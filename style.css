@@ -135,3 +135,13 @@ html, body { overscroll-behavior: none; } body { -webkit-user-select: none; user
 @media (max-width: 640px), (max-height: 500px) { #lines .line small.bad { font-size: 11px; line-height: 1.15; } #lines .line:has(small.bad) .track { display: none; } }
 
 #more { font-style: normal; font-size: 13px; font-weight: 600; color: #6fd3a2; font-variant-numeric: tabular-nums; }
+
+/* Tutorial: the card heads the left column, rings show what to press */
+#coach { background: var(--panel); border-radius: 10px; border-top: 5px solid var(--good); padding: 11px 14px 13px; box-shadow: 0 4px 16px #17252f33; pointer-events: auto; } #coach > small { color: var(--soft); font-size: 12px; } #coach h2 { margin: 1px 0 4px; font-size: 18px; line-height: 1.25; display: flex; justify-content: space-between; gap: 8px; } #coach h2 b { white-space: nowrap; font-variant-numeric: tabular-nums; } #coach p { margin: 5px 0; } #coach > div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; } #coach button { width: auto !important; }
+.ring { position: fixed; z-index: 4; pointer-events: none; border: 3px solid #e4572e; border-radius: 11px; animation: ring 1.2s ease-in-out infinite; } .ring.spot { border-radius: 50%; border-width: 4px; }
+@keyframes ring { 50% { box-shadow: 0 0 0 7px #e4572e40; } } @media (prefers-reduced-motion: reduce) { .ring { animation: none; } }
+@media (max-width: 640px), (max-height: 500px) { .lesson #left { width: min(calc(100vw - 108px), 330px); max-height: 48vh !important; } .lesson #plans { display: none; } #coach { padding: 7px 11px 9px; } #coach h2 { font-size: 15.5px; } #coach p { font-size: 13px; line-height: 1.3; margin: 3px 0; } #coach > div { margin-top: 6px; } }
+#menu.home h1:first-child { margin-bottom: 26px; }
+
+#coach.tip { border-top-color: #1769c2; }
+.help details { border-top: 1px solid var(--line); } .help details:last-child { border-bottom: 1px solid var(--line); margin-bottom: 12px; } .help summary { padding: 10px 2px; font-weight: 600; cursor: pointer; } .help summary:hover { background: var(--wash); } .help summary:focus-visible { outline: 3px solid #1769c2; } .help ul { margin: 0 0 12px; }

@@ -7,7 +7,7 @@ import { btn, el } from './ui.js';
 const KEY = 'metro-dev-settings';
 export function readSettings() {
   let saved = {}; try { saved = JSON.parse(localStorage.getItem(KEY)) || {}; } catch { /* first visit */ }
-  return { lang: navigator.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en', alarm: false, tips: true, pace: 'fast', ...saved };
+  return { lang: navigator.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en', alarm: false, tips: true, sound: 'on', taught: false, hints: true, seen: [], pace: 'fast', ...saved };
 }
 export class Menu {
   constructor(game) { this.game = game; this.box = document.getElementById('menu'); this.page = null; this.saves = null; }
@@ -28,10 +28,11 @@ export class Menu {
   }
   main() {
     const g = this.game, last = this.saves?.[0], item = (k, name, fn, small) => { const b = btn('', fn); b.dataset.k = k; b.append(el('b', {}, name)); if (small) b.append(el('small', {}, small)); return el('li', {}, b); };
+    const fresh = item('new', 'New game', () => this.show('cities')), learn = item('learn', 'Tutorial', () => g.learn(), g.settings.taught || last ? '' : 'New here? Start with this');
     const play = g.home
-      ? [last ? item('continue', 'Continue', () => this.openSave(last), el('span', {}, el('span', {}, CITIES[last.city || 'chongqing'].name), ' ', el('span', {}, when(last.day)))) : null, item('new', 'New game', () => this.show('cities'))]
+      ? [last ? item('continue', 'Continue', () => this.openSave(last), el('span', {}, el('span', {}, CITIES[last.city || 'chongqing'].name), ' ', el('span', {}, when(last.day)))) : null, ...(g.settings.taught || last ? [fresh, learn] : [learn, fresh])]
       : [item('resume', 'Resume', () => g.resume()), g.sim.over ? null : item('save', 'Save game', () => this.save())];
-    return [el('h1', {}, g.home ? 'Metro Dev' : 'Paused'), el('p', { className: 'where' }, g.home ? isZh() ? g.map.nameLocal : `${g.map.name} ${g.map.nameLocal}` : when(g.sim.time / CFG.day)),
+    return [el('h1', {}, g.home ? 'Metro Dev' : 'Paused'), g.home ? '' : el('p', { className: 'where' }, when(g.sim.time / CFG.day)),
       el('ul', { className: 'stops' }, ...[...play, item('load', 'Load game', () => this.show('load')), item('settings', 'Settings', () => this.show('settings')), item('help', 'How to play', () => g.ui.intro(() => this.draw(), 'Got it')), g.home ? null : item('quit', 'Quit to start page', () => g.quit())].filter(Boolean))];
   }
   async save() { this.note = 'Saving'; this.draw(); this.note = await this.game.saveGame() ? 'Game saved' : this.game.notSaved; if (this.open) this.draw(); }
@@ -49,9 +50,9 @@ export class Menu {
     const list = this.saves; return [this.head('Load game'), this.failed ? el('p', { className: 'bad' }, store.local ? 'Saved games could not be loaded: this browser does not allow it.' : 'Saved games could not be loaded: the game server did not answer.') : !list ? el('p', {}, 'Loading') : list.length ? el('ul', { className: 'rows saves' }, ...list.map(s => this.saveRow(s))) : el('p', {}, 'No saved games yet.'), el('p', { className: 'hint' }, 'The game saves itself every day while you play. Autosaves are kept for your last 5 games.' + (store.local ? ' Saves are kept in this browser only. Clearing its site data deletes them.' : ''))];
   }
   settings() {
-    const g = this.game, S = g.settings, pick = (key, options) => el('span', { className: 'pick' }, ...options.map(([v, label]) => { const b = btn(label, () => { g.change(key, v); this.draw(); }, { className: S[key] === v ? 'on' : '' }); b.dataset.k = key + v; b.ariaPressed = String(S[key] === v); return b; }));
+    const g = this.game, S = g.settings, pick = (key, options, also) => el('span', { className: 'pick' }, ...options.map(([v, label]) => { const b = btn(label, () => { g.change(key, v); also?.(v); this.draw(); }, { className: S[key] === v ? 'on' : '' }); b.dataset.k = key + v; b.ariaPressed = String(S[key] === v); return b; }));
     const row = (name, note, control) => el('li', {}, el('div', {}, el('b', {}, name), note ? el('small', {}, note) : null), control), onOff = [[true, 'On'], [false, 'Off']];
-    return [this.head('Settings'), el('ul', { className: 'rows' }, row(isZh() ? '语言 Language' : 'Language 语言', '', pick('lang', Object.entries(LANGS))), row('How new games start', 'Fast: the city fills up quickly, then levels off. Steady: slow at first, then faster and faster', pick('pace', [['fast', 'Fast'], ['steady', 'Steady']])), row('Pause when a new place becomes overcrowded', 'Gives you time to react', pick('alarm', onOff)), row('Show how to play before a new game', '', pick('tips', onOff)))];
+    return [this.head('Settings'), el('ul', { className: 'rows' }, row(isZh() ? '语言 Language' : 'Language 语言', '', pick('lang', Object.entries(LANGS))), row('How new games start', 'Fast: the city fills up quickly, then levels off. Steady: slow at first, then faster and faster', pick('pace', [['fast', 'Fast'], ['steady', 'Steady']])), row('Sound effects', '', pick('sound', [['on', 'On'], ['low', 'Quiet'], ['off', 'Off']])), row('Pause when a new place becomes overcrowded', 'Gives you time to react', pick('alarm', onOff)), row('Tips while you play', 'Each one appears once. Press On to see them all again', pick('hints', onOff, v => { if (v) g.change('seen', []); })), row('Show how to play before a new game', '', pick('tips', onOff)))];
   }
 }
 const when = day => `Week ${Math.floor(day / 7) + 1}, ${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][Math.floor(day) % 7]}`;

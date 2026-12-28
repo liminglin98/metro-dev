@@ -8,6 +8,9 @@ import { both, setLang, useNames } from './i18n.js';
 import { Menu, readSettings } from './menu.js';
 import { packSim, summary, unpackSim } from './save.js';
 import { store } from './store.js';
+import { Sound, soundFor } from './sound.js';
+import { LESSON, Tutorial } from './tutorial.js';
+import { Tips } from './tips.js';
 
 const params = new URLSearchParams(location.search);
 const maps = new Map();
@@ -29,12 +32,12 @@ class Game {
   constructor() {
     this.settings = readSettings(); setLang(this.settings.lang); this.home = true; this.writing = Promise.resolve(); this.map = first; useNames(first); this.sim = showcase(first);
     this.cv = document.getElementById('map'); this.view = new Renderer(this.cv, this.sim); this.ui = new UI(this);
-    this.speed = 0; this.last = 1; this.layer = 'city'; this.newRun(); this.reset(); this.listen(); this.menu = new Menu(this);
+    this.speed = 0; this.last = 1; this.layer = 'city'; this.newRun(); this.reset(); this.listen(); this.menu = new Menu(this); this.sound = new Sound(this.settings.sound); this.tutorial = new Tutorial(this); this.tips = new Tips(this);
     let then = performance.now(), debt = 0;
     const frame = now => {
       debt += Math.min(0.1, (now - then) / 1000) * this.speed; then = now;
       while (debt >= CFG.step) { this.sim.step(); debt -= CFG.step; }
-      if (this.home) this.sim.events.length = 0; else { this.news(); this.ui.update(); } this.view.draw(this); requestAnimationFrame(frame);
+      if (this.home) this.sim.events.length = 0; else { this.news(); this.ui.update(); } this.tutorial.update(); this.tips.update(); this.view.draw(this); requestAnimationFrame(frame);
     };
     requestAnimationFrame(frame);
   }
@@ -44,7 +47,7 @@ class Game {
   pastRuns() { try { return JSON.parse(localStorage.getItem('metro-dev-runs')) || []; } catch { return []; } }
   runLog() { return { id: this.runId, started: this.started, saved: new Date().toISOString(), browser: navigator.userAgent, screen: `${innerWidth}x${innerHeight}`, ...this.sim.log() }; }
   save(leaving = false) {
-    if (!this.sim.actions.length) return; const log = this.runLog(), id = this.runId, body = JSON.stringify(log);
+    if (!this.sim.actions.length || this.tutorial.on) return; const log = this.runLog(), id = this.runId, body = JSON.stringify(log);
     localStorage.setItem('metro-dev-runs', JSON.stringify([{ id, city: this.map.id, started: log.started, day: log.day, delivered: log.delivered, residents: log.residents, end: log.over && `${log.over.place}: ${log.over.why.filter(w => w.over).map(w => w.why).join('; ')}` }, ...this.pastRuns().filter(r => r.id !== id)].slice(0, 30)));
     if (store.local) return;      // no game computer to send the full log to
     if (leaving) navigator.sendBeacon('runs', body);
@@ -52,17 +55,18 @@ class Game {
   }
   download() { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(this.runLog())], { type: 'application/json' })); a.download = this.runId + '.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
   // ---- start page, new games and saves ----
-  enter(sim) { this.home = false; document.body.classList.remove('home'); this.menu.hide(); this.sim = sim; this.dayKept = sim.day; this.view.setSim(sim); this.reset(); this.view.reset(); this.layer = 'city'; this.ui.toggleStats(false); this.ui.translate(); }
-  goHome() { this.home = true; document.body.classList.add('home'); this.sim = showcase(this.map); this.view.setSim(this.sim); this.reset(); this.view.reset(); this.ui.tip(''); this.ui.toggleStats(false); this.speed = 1; this.menu.show(); }
+  enter(sim) { this.tutorial.stop(); this.home = false; document.body.classList.remove('home'); this.menu.hide(); this.sim = sim; this.dayKept = sim.day; this.view.setSim(sim); this.reset(); this.view.reset(); this.layer = 'city'; this.ui.toggleStats(false); this.ui.translate(); }
+  goHome() { this.tutorial.stop(); this.home = true; document.body.classList.add('home'); this.sim = showcase(this.map); this.view.setSim(this.sim); this.reset(); this.view.reset(); this.ui.tip(''); this.ui.toggleStats(false); this.speed = 1; this.menu.show(); }
   useMap(map) { this.map = map; useNames(map); }
   fresh() { const seed = this.seeded ? 0 : +params.get('seed'); this.seeded = true; this.enter(new Sim(this.map, seed || Math.floor(Math.random() * 1e9), this.settings.pace === 'steady' ? 'steady' : 'busy')); this.newRun(); }      // ?seed= applies to the first game
   async newGame(city) { if (city && city !== this.map.id) this.useMap(await getMap(city)); this.change('city', this.map.id); this.fresh(); this.setSpeed(0); if (this.settings.tips) this.ui.intro(() => this.setSpeed(1)); else this.setSpeed(1); }
+  async learn() { const map = await getMap(LESSON.city); await this.leave(); this.useMap(map); this.enter(new Sim(map, LESSON.seed, this.settings.pace === 'steady' ? 'steady' : 'busy')); this.newRun(); this.setSpeed(0); this.tutorial.start(); }
   restart() { if (!this.sim.over) this.leave(); this.fresh(); this.setSpeed(1); }
-  leave() { if (this.home || this.sim.over) return; this.save(); return this.saveGame(true); }      // keep the game before something replaces it
+  leave() { if (this.home || this.sim.over || this.tutorial.on) return; this.save(); return this.saveGame(true); }      // keep the game before something replaces it
   async quit() { const kept = this.leave(); this.setSpeed(0); await kept; this.goHome(); }
   pause() { if (this.home || this.menu.open) return; this.wasOn = this.speed; this.setSpeed(0); this.menu.show(); }
   resume() { this.menu.hide(); if (this.wasOn) this.setSpeed(this.wasOn); }
-  change(key, v) { this.settings[key] = v; localStorage.setItem('metro-dev-settings', JSON.stringify(this.settings)); if (key === 'lang') { setLang(v); this.ui.translate(); } }
+  change(key, v) { this.settings[key] = v; localStorage.setItem('metro-dev-settings', JSON.stringify(this.settings)); if (key === 'sound') { this.sound.level = v; this.sound.wake(); } if (key === 'lang') { setLang(v); this.ui.translate(); } }
   listSaves() { return this.writing.then(() => store.list()); }
   deleteSave(id) { return this.writing = this.writing.then(() => store.remove(id)).catch(() => {}); }
   // One autosave per game, replaced each day; saving by hand always makes a new one. Resolves to true once stored.
@@ -77,13 +81,13 @@ class Game {
   }
   get notSaved() { return store.local ? 'The game could not be saved: this browser is out of space or does not allow it' : 'The game could not be saved: the game server did not answer'; }
   keep() {                       // daily autosave
-    if (this.sim.over || this.sim.day === this.dayKept) return; this.dayKept = this.sim.day;
+    if (this.sim.over || this.tutorial.on || this.sim.day === this.dayKept) return; this.dayKept = this.sim.day;
     this.saveGame(true).then(ok => { if (!ok && !this.warned) this.ui.say(this.notSaved, true); this.warned = !ok; });
   }
   get draftColor() { return this.quote?.track || this.tool === 'track' ? '#4a5a64' : this.active != null ? this.sim.net.lines.get(this.active)?.color : this.nextColor; }
   get nextColor() { return this.sim.net.nextColor; }
   setSpeed(v) { if (v) this.last = v; this.speed = v; }
-  act(r) { if (!r.ok) this.ui.say(r.msg, true); return r.ok; }
+  act(r) { this.sound.play(r.ok ? soundFor(this.sim.actions.at(-1)?.[1]) : 'error'); if (!r.ok) this.ui.say(r.msg, true); return r.ok; }
   look(p) { this.view.follow = false; this.view.cx = p.x; this.view.cy = p.y; }
   zoomBy(f) { this.view.follow = false; this.view.zoom(innerWidth / 2, innerHeight / 2, f); }
   openTray(t) { const keep = this.active; this.setTool(t === 'station' || t === 'track' ? t : 'pan'); this.tray = t; if (t === 'track') { this.active = null; this.selected = null; } if (t === 'station') this.active = null; else if (t === 'train' && keep != null) this.tool = 'line'; }
@@ -101,13 +105,14 @@ class Game {
   news() {
     this.keep();
     for (const e of this.sim.events.splice(0)) {
+      if (e.type === 'crowd') this.sound.play('crowd'); else if (e.type === 'week') this.sound.play('week'); else if (['project', 'town', 'district'].includes(e.type)) this.sound.play('news');
       if (e.type === 'crowd' && this.settings.alarm && this.speed) this.setSpeed(0);
       if (e.type === 'week') { this.save(); this.ui.say(`New week: grant +${e.data.grant}. Last week's fares: ${e.data.fares.toFixed(1)}${e.data.land >= 0.1 ? `, land value: ${e.data.land.toFixed(1)}` : ''}${e.data.fees ? `. Feeder buses: -${e.data.fees}` : ''}`); }
       if (e.type === 'project') { const { p, what } = e.data; this.ui.say({ planned: `Announced: ${p.name.toLowerCase()} at ${both({ name: p.place, zh: p.zh })}`, open: `${p.name} at ${p.place} is open.${p.paid ? ` The city paid you ${p.paid} for serving it on time` : p.lasts ? '' : ' No station was serving it, so no bonus'}`, over: `The ${p.name.toLowerCase()} at ${p.place} has ended` }[what], false, p); }
       if (e.type === 'town') this.ui.say(`New town planned: ${both(e.data.c)}. It opens in ${CFG.newTown.notice} days${e.data.rich ? '. The city has a budget surplus, so it plans new towns faster' : ''}`, false, e.data.c);
       if (e.type === 'district') this.ui.say(`${both(e.data)} is starting to grow`, false, e.data);
     }
-    if (this.sim.over && !this.ended) { this.ended = true; this.save(); this.deleteSave(this.runId + '-auto'); this.ui.toggleStats(false); this.look(this.sim.over.o); const key = 'metro-dev-best' + (this.map.id === 'chongqing' ? '' : '-' + this.map.id), best = Math.max(this.sim.delivered, +localStorage.getItem(key) || 0); localStorage.setItem(key, best); this.ui.gameOver(best, () => this.restart()); }
+    if (this.sim.over && !this.ended) { this.ended = true; this.tutorial.stop(); this.sound.play('over'); this.save(); this.deleteSave(this.runId + '-auto'); this.ui.toggleStats(false); this.look(this.sim.over.o); const key = 'metro-dev-best' + (this.map.id === 'chongqing' ? '' : '-' + this.map.id), best = Math.max(this.sim.delivered, +localStorage.getItem(key) || 0); localStorage.setItem(key, best); this.ui.gameOver(best, () => this.restart()); }
   }
   stationAt(px, py, r = 20) { let best = null; for (const s of this.sim.net.stations.values()) { const [x, y] = this.view.toScreen(s.x, s.y), d = Math.hypot(x - px, y - py); if (d < r) { r = d; best = s; } } return best; }
   lineAt(px, py) { return this.trackAt(px, py)?.id ?? null; }
