@@ -1,0 +1,407 @@
+// Stations, track segments, lines and trains: building, pricing, refunds and passenger routing.
+import { CFG, LINE_COLORS, STATIONS, TRACKS, TRAINS } from './config.js';
+import { bends, cutPath, detours, nearestOnPath, pathLength } from './terrain.js';
+
+// Two stations can be joined by one track of each kind, so the kind is part of the key (left out for metro).
+export const segKey = (a, b, kind = 'metro') => (a < b ? a + '-' + b : b + '-' + a) + (kind === 'metro' ? '' : ':' + kind);
+export const slotsOf = type => TRAINS[type].slots || 1;
+export const trackFor = type => Object.keys(TRACKS).find(k => TRACKS[k].trains.includes(type));
+
+// Extras beyond the basic station, worked out from its floors
+export const stationSize = s => Object.defineProperties(s, { floors: { configurable: true, enumerable: true, get() { return this.decks.length - 1; } }, platforms: { configurable: true, enumerable: true, get() { return this.decks.reduce((m, p) => m + p - 1, 0); } } });
+
+export class Network {
+  constructor(terrain) {
+    this.t = terrain; this.stations = new Map(); this.segments = new Map(); this.lines = new Map();
+    this.nextStation = 1; this.nextLine = 1; this.nextTrain = 1; this.version = 0;
+    this.region = null;          // buildable rectangle {x0, y0, x1, y1}, set by the simulation
+  }
+
+  // ---- branches ----
+  // A line can fan out at both ends, like the RER A: a shared trunk with up to three end stations on each side.
+  // Track is oriented from the "first" side to the "last" side, and one service runs between every pair of ends that
+  // can be linked without turning back. Services share number, colour, platforms and ONE fleet: at each end station
+  // a train picks its next destination. `root` is the id of the original service, which always exists.
+  family(l) { return [...this.lines.values()].filter(o => o.root === l.root); }
+  roots(ids) { return new Set([...ids].map(i => this.lines.get(i)?.root ?? i)); }
+  get families() { return this.roots(this.lines.keys()).size; }
+  // Oriented track pieces, plus stations inside the line where some trains turn back.
+  tree(l) {
+    const edges = new Map(), kin = this.family(l); for (const o of kin) for (let i = 1; i < o.stops.length; i++) edges.set(segKey(o.stops[i - 1], o.stops[i]), [o.stops[i - 1], o.stops[i]]);
+    const list = [...edges.values()], into = new Set(list.map(e => e[1])), out = new Set(list.map(e => e[0]));
+    return { edges: list, into, out, nodes: new Set(list.flat()), firstTurns: new Set(kin.map(o => o.stops[0]).filter(v => into.has(v))), lastTurns: new Set(kin.map(o => o.stops[o.stops.length - 1]).filter(v => out.has(v))) };
+  }
+  // Rebuilds the services from oriented track. Trains of services that vanish go to the root.
+  retile(root, edges, firstTurns = new Set(), lastTurns = new Set()) {
+    const out = new Map(), into = new Set(edges.map(e => e[1])), paths = []; for (const [a, b] of edges) out.set(a, [...(out.get(a) || []), b]);
+    const walk = path => { const v = path[path.length - 1], next = out.get(v) || []; if (path.length > 1 && (!next.length || lastTurns.has(v))) paths.push(path); for (const n of next) walk([...path, n]); };
+    for (const v of new Set(edges.map(e => e[0]))) if (!into.has(v) || firstTurns.has(v)) walk([v]);
+    const kin = this.family(root), free = new Set(kin), take = paths.map(p => { const o = [...free].find(o => o.stops[0] === p[0] && o.stops[o.stops.length - 1] === p[p.length - 1]); if (o) free.delete(o); return o; });
+    if (free.has(root)) { let i = take.findIndex(o => !o); if (i < 0) { i = 0; free.add(take[0]); } take[i] = root; free.delete(root); }
+    paths.forEach((p, i) => {
+      let o = take[i]; if (!o && free.size) { o = [...free][0]; free.delete(o); }
+      if (!o) { o = { id: this.nextLine++, root: root.id, num: root.num, kind: root.kind, name: root.name, color: root.color, trains: [], load: 0, rode: 0, rodeLog: [], loop: false }; this.lines.set(o.id, o); }
+      o.stops = p;
+    });
+    for (const o of free) { root.trains.push(...o.trains); root.rode += o.rode; this.lines.delete(o.id); }
+    const ids = new Set([...kin, ...this.family(root)].map(o => o.id)); for (const g of this.segments.values()) for (const id of ids) g.lines.delete(id);
+    for (const o of this.family(root)) for (const k of this.lineSegments(o)) this.segments.get(k).lines.add(o.id);
+    root.sent = {}; this.version++;
+  }
+  // End stations of a line: { id, side: 0 first or 1 last, weight, every: seconds between trains there }.
+  ends(l) {
+    const R = this.lines.get(l.root); if (R.loop) return []; const F = this.fleet(R), found = new Map();
+    for (const o of F.kin) for (const [side, id] of [[0, o.stops[0]], [1, o.stops[o.stops.length - 1]]]) { const k = side + ':' + id, e = found.get(k) || { id, side, weight: R.weights?.[id] || 1, share: 0 }; e.share += F.share.get(o.id); found.set(k, e); }
+    return [...found.values()].map(e => ({ ...e, every: F.running ? F.cycle / F.running / e.share : Infinity })).sort((a, b) => a.side - b.side);
+  }
+  // Shared facts about a line's fleet, remembered until something changes. Trains are split between services by the weights of their ends.
+  fleet(l) {
+    if (this.fleetAt !== this.version) { this.fleetAt = this.version; this.fleets = new Map(); }
+    let F = this.fleets.get(l.root); if (F) return F;
+    const R = this.lines.get(l.root), kin = this.family(l), trains = kin.flatMap(o => o.trains), run = trains.filter(t => t.delay <= 0); let speed = Infinity; for (const t of run) speed = Math.min(speed, TRAINS[t.type].speed); if (speed === Infinity) speed = TRAINS[trains[0]?.type || TRACKS[R.kind].trains[0]].speed;
+    const w = kin.map(o => o.loop ? 1 : (R.weights?.[o.stops[0]] || 1) * (R.weights?.[o.stops[o.stops.length - 1]] || 1)), sum = w.reduce((m, v) => m + v, 0), share = new Map(kin.map((o, i) => [o.id, w[i] / sum]));
+    const cycle = kin.reduce((m, o) => m + share.get(o.id) * this.tripTime(o, speed), 0), on = new Map(); for (const o of kin) for (const k of this.lineSegments(o)) on.set(k, (on.get(k) || 0) + share.get(o.id));
+    F = { kin, trains, used: trains.reduce((m, t) => m + slotsOf(t.type), 0), running: run.length, speed, share, cycle, on, trunk: Math.max(0, ...on.values()) }; this.fleets.set(l.root, F); return F;
+  }
+
+  // ---- prices ----
+  stationCost(x, y, kind = 'small') { return (this.t.at(x, y) === 2 ? CFG.cost.stationHill : this.t.inOld(x, y) ? CFG.cost.stationOld : CFG.cost.station) + this.gradeCost({ floors: 0, platforms: 0 }, kind); }
+  stationProblem(x, y) {
+    if (!this.t.inside(x, y)) return 'Outside the map';
+    const r = this.region; if (r && (x < r.x0 || x > r.x1 || y < r.y0 || y > r.y1)) return 'The city has not reached here yet';
+    if (this.t.at(x, y) === 1) return "Can't build in the river";
+    for (const s of this.stations.values()) if (Math.hypot(s.x - x, s.y - y) < CFG.station.minGap) return 'Too close to another station';
+    return null;
+  }
+  lineFee(n = this.families) { const C = CFG.cost; return C.line + C.lineStep * n + C.lineRise * Math.max(0, n + 1 - C.lineMany) ** 2; }      // for a line when there are n already
+  // A colour no line has yet, or the least used one.
+  get nextColor() { const used = new Map(); for (const i of this.roots(this.lines.keys())) { const c = this.lines.get(i).color; used.set(c, (used.get(c) || 0) + 1); } return LINE_COLORS.reduce((a, b) => (used.get(b) || 0) < (used.get(a) || 0) ? b : a); }
+  // The existing track, or the cheapest route: a standard 45-degree bend unless another shape clearly saves money on water or ridges.
+  planSegment(a, b, kind = 'metro') {
+    const old = this.segments.get(segKey(a, b, kind));
+    if (old) return { ...old, shared: true, cost: 0 };
+    const A = this.stations.get(a), B = this.stations.get(b);
+    const key = [A.x, A.y, B.x, B.y].join(); this.plans ||= new Map(); let best = this.plans.get(key);
+    if (!best) {
+      const rate = (path, ugly = 0) => { const price = this.t.price(path); return { path, price, score: price.total + ugly }; }, pick = list => list.reduce((p, q) => q.score < p.score - 1e-9 ? q : p);
+      best = pick(bends(A.x, A.y, B.x, B.y).map(p => rate(p)));
+      if (best.price.rivers || best.price.hills) {
+        const hits = p => p.price.rivers + p.price.hills, other = detours(A.x, A.y, B.x, B.y).filter(o => o.path.every(([x, y]) => this.t.inside(x, y))).map(o => ({ ...rate(o.path, o.ugly), round: o.round }));
+        best = pick([best, ...other.filter(o => !o.round)]);
+        best = pick([best, ...other.filter(o => o.round && hits(o) < hits(best))]);      // going round must remove a crossing, not just narrow it
+      }
+      if (this.plans.size > 20000) this.plans.clear(); this.plans.set(key, best);
+    }
+    return { a, b, kind, path: best.path, price: best.price, shared: false, cost: best.price.total * TRACKS[kind].rate };
+  }
+  // Existing track of one kind from a to b, as a list of stations, if it isn't much longer than going straight. `avoid`: stations not to touch.
+  trace(a, b, kind, avoid = new Set()) {
+    if (this.segments.has(segKey(a, b, kind))) return [a, b];
+    const next = new Map(); for (const g of this.segments.values()) if (g.kind === kind) for (const [x, y] of [[g.a, g.b], [g.b, g.a]]) { if (!next.has(x)) next.set(x, []); next.get(x).push([y, g.price.length]); }
+    if (!next.has(a) || !next.has(b)) return null;
+    const best = new Map([[a, 0]]), from = new Map(), todo = new Set([a]);
+    while (todo.size) { const v = [...todo].reduce((p, q) => best.get(q) < best.get(p) ? q : p); todo.delete(v); if (v === b) break; for (const [w, d] of next.get(v)) { const s = best.get(v) + d; if ((w === b || !avoid.has(w)) && s < (best.get(w) ?? Infinity) - 1e-9) { best.set(w, s); from.set(w, v); todo.add(w); } } }
+    if (!best.has(b) || best.get(b) > this.planSegment(a, b, kind).price.length * CFG.track.most) return null;
+    const out = [b]; while (out[0] !== a) out.unshift(from.get(out[0])); return out;
+  }
+  // The kind of track a new line should use: one that already covers the whole route, or else the preferred one.
+  // Whether to use a way over existing track (from trace) rather than build direct track. choice: 'old' or 'new' if the player chose.
+  follows(way, kind, choice) {
+    if (!way || way.length < 3) return !!way; if (choice) return choice === 'old'; const p = this.planSegment(way[0], way.at(-1), kind).price, C = CFG.track; let km = 0; for (let i = 1; i < way.length; i++) km += this.segment(way[i - 1], way[i], kind).price.length;
+    return km <= p.length * (p.rivers + p.hills ? C.detour : C.near);
+  }
+  bestKind(ids, prefer = 'metro') { return [prefer, ...Object.keys(TRACKS)].find(k => ids.length > 1 && ids.every((v, i) => !i || this.follows(this.trace(ids[i - 1], v, k), k))) || prefer; }
+  // Quote for laying track without a line.
+  quoteTrack(ids, kind) {
+    const q = { ...this.blank(), track: true, asked: ids, ids, kind, opt: {}, lineId: null }; for (let i = 1; i < ids.length; i++) q.segs.push(this.planSegment(ids[i - 1], ids[i], kind));
+    if (ids.length < 2) q.problem = 'Drag to another station'; else if (q.segs.every(s => s.shared)) {      // all there already: another pair of tracks alongside
+      const keys = [...new Set(ids.slice(1).map((v, i) => segKey(ids[i], v, kind)))], open = keys.filter(k => this.upgradeCost(this.segments.get(k), 'pair') < Infinity); q.double = open;
+      if (!open.length) q.problem = 'This track already has 4 tracks'; else { q.segs = open.map(k => { const g = this.segments.get(k); return { path: g.path, price: g.price, kind, cost: this.upgradeCost(g, 'pair'), shared: false }; }); }
+    }
+    this.addCosts(q, null); return q;
+  }
+  blank() { return { segs: [], flat: 0, river: 0, hill: 0, reused: 0, flatCost: 0, riverCost: 0, hillCost: 0, old: 0, oldCost: 0, fee: 0, total: 0, problem: null }; }
+  tooManyLines(seg, root) { const on = this.roots(seg.lines || []); return seg.shared && !on.has(root) && on.size >= CFG.segmentLines; }
+  addCosts(q, root) {            // adds up q.segs; existing track is free
+    for (const s of q.segs) {
+      if (this.tooManyLines(s, root)) q.problem ||= `Only ${CFG.segmentLines} lines fit on one track`;
+      q.total += s.cost;
+      if (s.shared) q.reused += s.price.length; else for (const k of ['flat', 'river', 'hill', 'old']) { q[k] += s.price[k] || 0; q[k + 'Cost'] += (s.price[k + 'Cost'] || 0) * TRACKS[s.kind].rate; }
+    }
+  }
+  // Quote for running a line through `ids`. lineId null means a new line. Otherwise ids[0] is a station of that line:
+  // from an end station the line is extended; from anywhere else (or with opt.branch) a branch is added.
+  // A branch serves trains coming from one side; opt.flip picks the other side. opt.redraw replaces the line's whole route.
+  // Missing track is built, of the line's kind (opt.kind for a new line). Stations only passed on the way are listed in q.passes.
+  quote(ids, lineId = null, opt = {}) {
+    const asked = ids, whole = lineId == null ? null : this.lines.get(this.lines.get(lineId).root), line = opt.redraw ? null : whole, T = line && this.tree(line), kin = line ? this.family(line) : [], kind = opt.kind || whole?.kind || this.bestKind(ids, opt.prefer);
+    if (line && !line.loop) while (ids.length > 2 && T.edges.some(([a, b]) => (a === ids[0] && b === ids[1]) || (b === ids[0] && a === ids[1]))) ids = ids.slice(1);      // dragged along the line first: start where it leaves the track
+    const q = { ...this.blank(), asked, ids, lineId: whole ? whole.id : null, kind, opt, redraw: !!opt.redraw, passes: [] }, from = ids[0]; let run = [from], can = true;
+    if (ids.length < 2) q.problem = 'Drag to another station';
+    if (!line && whole) { if (kind !== whole.kind) q.problem = 'A line stays on one kind of track'; } else if (!line) { q.fee = this.lineFee(); }
+    else if (line.loop) q.problem = 'This line is a closed loop';
+    else if (!T.nodes.has(from)) q.problem = 'Start from a station on this line';
+    else {
+      q.atEnd = !T.into.has(from) || !T.out.has(from); q.branch = !q.atEnd || !!opt.branch; can = !q.branch && kin.length < 2;
+      if (q.branch) {
+        const P = i => this.stations.get(i), to = P(ids[1]), turn = o => { const ax = P(from).x - P(o).x, ay = P(from).y - P(o).y, bx = to.x - P(from).x, by = to.y - P(from).y; return -(ax * bx + ay * by) / (Math.hypot(ax, ay) * Math.hypot(bx, by) || 1); };
+        const before = T.edges.filter(e => e[1] === from).map(e => e[0]), after = T.edges.filter(e => e[0] === from).map(e => e[1]); q.choice = before.length > 0 && after.length > 0;
+        // Trains come from the side with more of the line behind it, unless that means a much sharper turn.
+        const beyond = (i, j) => { const seen = new Set(), todo = [from]; while (todo.length) { const v = todo.pop(); for (const e of T.edges) if (e[i] === v && !seen.has(e[j])) { seen.add(e[j]); todo.push(e[j]); } } return seen.size / T.nodes.size; };
+        const score = (list, size) => size - 0.5 * Math.min(...list.map(turn));
+        q.side = !before.length ? 0 : !after.length ? 1 : to && score(before, beyond(1, 0)) < score(after, beyond(0, 1)) ? 0 : 1; if (q.choice && opt.flip) q.side = 1 - q.side;
+        const ends = this.ends(line); q.fee = CFG.cost.branch; if (ends.filter(e => e.side === q.side).length >= CFG.maxEnds) q.problem ||= `No more than ${CFG.maxEnds} end stations on one side`;
+        q.partners = [...new Set(kin.filter(o => { const i = o.stops.indexOf(from); return q.side ? i > 0 : i >= 0 && i < o.stops.length - 1; }).map(o => q.side ? o.stops[0] : o.stops[o.stops.length - 1]))];      // ends its trains will run to and from
+        run = [...T.nodes];
+      } else { q.extend = kin.filter(o => o.stops[0] === from || o.stops[o.stops.length - 1] === from); run = kin.length > 1 ? [...T.nodes] : line.stops[0] === from ? [...line.stops].reverse() : line.stops; }
+    }
+    const own = new Set(T ? T.edges.map(e => segKey(...e)) : []), visited = new Set(run), n = run.length;
+    ids = ids.slice(0, 1).concat(ids.slice(1).flatMap((v, i) => { const way = own.has(segKey(ids[i], v)) ? null : this.trace(ids[i], v, kind, new Set([...visited, ...ids])), use = this.follows(way, kind, opt.track); if (way?.length > 2 && q.other !== 'new') q.other = use ? 'new' : 'old'; if (use) q.passes.push(...way.slice(1, -1)); return use ? way.slice(1) : [v]; })); q.ids = ids;
+    for (let i = 1; i < ids.length; i++) {
+      const key = segKey(ids[i - 1], ids[i]), closes = can && ids[i] === run[0] && i === ids.length - 1 && n + i - 2 >= 2;
+      if (own.has(key)) q.problem ||= 'This line already uses that track'; own.add(key);
+      if (visited.has(ids[i]) && !closes) q.problem ||= 'A line can visit each station once';
+      visited.add(ids[i]); q.segs.push(this.planSegment(ids[i - 1], ids[i], kind));
+    }
+    this.addCosts(q, line ? line.root : null); q.total += q.fee;
+    return q;
+  }
+
+  // ---- building (money is handled by the simulation) ----
+  // Real local name: the closest unused one, preferring metro stations over estates.
+  localName(x, y) {
+    const used = new Set([...this.stations.values()].map(s => s.name)); let best = null, score = 3.2;
+    for (const [en, zh, nx, ny, rank] of this.t.map.names || []) { const v = Math.hypot(nx - x, ny - y) + rank * 0.5; if (v < score && !used.has(en)) { score = v; best = [en, zh]; } }
+    return best || ['Station ' + this.nextStation, ''];
+  }
+  // Track close enough for a new station at (x, y) to join, with the exact spot on it.
+  trackNear(x, y) {
+    let best = null;
+    for (const [key, seg] of this.segments) { const p = nearestOnPath(seg.path, x, y); if (p.d <= CFG.station.snap && (!best || p.d < best.d) && this.t.at(p.x, p.y) !== 1) best = { key, seg, ...p }; }
+    if (best) { best.all = [...this.segments].filter(([, g]) => { if (g === best.seg) return true; const p = nearestOnPath(g.path, best.x, best.y); return p.d < 0.02 && segKey(g.a, g.b) === segKey(best.seg.a, best.seg.b); }); best.lines = new Set(best.all.flatMap(([, g]) => [...g.lines])); }      // tracks of other kinds on the same route
+    return best;
+  }
+  addStation(x, y, kind = 'small') {
+    const [name, zh] = this.localName(x, y);
+    const s = { name, zh, decks: Array.from({ length: 1 + STATIONS[kind].floors }, (_, i, F = 1 + STATIONS[kind].floors) => 1 + Math.floor((STATIONS[kind].platforms + F - 1 - i) / F)), deck: {}, buses: 0, fed: 0,
+      on: 0, off: 0, onLog: [], offLog: [],  id: this.nextStation++, x, y, paid: this.stationCost(x, y, kind), queue: [], crowd: 0, served: 0 };
+    stationSize(s); this.stations.set(s.id, s); this.version++; return s;
+  }
+  // Splits a piece of track at a station standing on it. Every line using the track now stops there.
+  split(key, s, along) {
+    const seg = this.segments.get(key), len = pathLength(seg.path), parts = [[seg.a, cutPath(seg.path, 0, along)], [seg.b, cutPath(seg.path, along, len).reverse()]];
+    this.segments.delete(key);
+    for (const [end, path] of parts) this.segments.set(segKey(end, s.id, seg.kind), { a: end, b: s.id, kind: seg.kind, level: seg.level, pairs: seg.pairs, path, price: this.t.price(path), lines: new Set(seg.lines) });
+    for (const id of seg.lines) this.insertStop(this.lines.get(id), seg.a, seg.b, s.id);
+    this.version++;
+  }
+  insertStop(line, a, b, sid) {
+    const i = line.stops.indexOf(a), j = line.stops.indexOf(b);
+    if (Math.abs(i - j) === 1 && !(line.loop && line.stops.length === 2)) line.stops.splice(Math.max(i, j), 0, sid); else line.stops.push(sid);   // else: the closing link of a loop
+  }
+  // Quote for pulling the track between two neighbouring stops over to another station. Branches using it move too.
+  quoteReroute(lineId, key, sid) {
+    const line = this.lines.get(lineId), old = this.segments.get(key), kin = this.family(line).filter(l => old.lines.has(l.id)), segs = [this.planSegment(old.a, sid, old.kind), this.planSegment(sid, old.b, old.kind)];
+    const q = { ...this.blank(), reroute: key, sid, ids: [old.a, sid, old.b], asked: [old.a, sid, old.b], opt: {}, kind: old.kind, lineId, kin, segs };
+    if (kin.some(l => l.stops.includes(sid))) q.problem = 'This line already goes through there';
+    this.addCosts(q, line.root); return q;
+  }
+  laySegments(q, line) {
+    for (const s of q.segs) {
+      const key = segKey(s.a, s.b, s.kind);
+      if (!this.segments.has(key)) this.segments.set(key, { a: s.a, b: s.b, kind: s.kind, level: 0, path: s.path, price: s.price, lines: new Set() });
+      if (line) this.segments.get(key).lines.add(line.id);
+    }
+  }
+  applyReroute(q) {
+    const line = this.lines.get(q.lineId), old = this.segments.get(q.reroute);
+    for (const l of q.kin) { this.dropSegment(q.reroute, l.id); this.laySegments(q, l); this.insertStop(l, old.a, old.b, q.sid); } this.version++; return line;
+  }
+  applyQuote(q) {
+    if (q.track) { this.laySegments(q, null); this.version++; return null; }
+    let line = q.lineId == null ? null : this.lines.get(q.lineId);
+    if (q.redraw) { for (const o of this.family(line)) { for (const k of this.lineSegments(o)) this.dropSegment(k, o.id); if (o !== line) { line.trains.push(...o.trains); line.rode += o.rode; this.lines.delete(o.id); } } line.stops = [q.ids[0]]; line.loop = false; line.skips = {}; delete line.weights; line.sent = {}; }
+    if (q.branch) {
+      const T = this.tree(line), chain = q.ids.slice(1).map((v, i) => q.side ? [q.ids[i], v] : [v, q.ids[i]]);
+      if (q.atEnd) (q.side ? T.lastTurns : T.firstTurns).add(q.ids[0]);                                // some trains still end here
+      for (const i of q.passes) (line.skips ||= {})[i] = true;
+      this.laySegments(q, line); this.retile(line, [...T.edges, ...chain], T.firstTurns, T.lastTurns); return line;
+    }
+    if (!line) {
+      const nums = new Set([...this.lines.values()].map(l => l.num)); let num = 1; while (nums.has(num)) num++;
+      line = { id: this.nextLine, root: this.nextLine++, num, kind: q.kind, name: 'Line ' + num, color: this.nextColor, stops: [q.ids[0]], loop: false, trains: [], load: 0, rode: 0, rodeLog: [] };
+      this.lines.set(line.id, line);
+    }
+    for (const i of q.passes) (line.skips ||= {})[i] = true;
+    for (const l of q.extend || [line]) {
+      this.laySegments(q, l); const more = q.ids.slice(1);
+      if (l.stops.length > 1 && q.ids[0] === l.stops[0]) l.stops.unshift(...more.reverse()); else l.stops.push(...more);
+      if (l.stops.length > 3 && l.stops[0] === l.stops[l.stops.length - 1]) { l.loop = true; l.stops.pop(); }
+    }
+    this.version++;
+    return line;
+  }
+  // Track stays when a line leaves it. Removing unused track returns half of its flat part, nothing for crossings or upgrades.
+  trackRefund(key) { const g = this.segments.get(key); return g.price.flatCost * TRACKS[g.kind].rate * CFG.refund; }
+  get unused() { return [...this.segments].filter(([, g]) => !g.lines.size).map(([k]) => k); }
+  dropSegment(key, lineId) { this.segments.get(key).lines.delete(lineId); }
+  lineSegments(line) {
+    const out = []; for (let i = 0; i + 1 < line.stops.length; i++) out.push(segKey(line.stops[i], line.stops[i + 1], line.kind));
+    if (line.loop) out.push(segKey(line.stops[line.stops.length - 1], line.stops[0], line.kind));
+    return out;
+  }
+  trainRefund(t) { const k = TRAINS[t.type]; return (k.cost + k.car * (t.cars - CFG.train.startCars)) * CFG.refund; }
+  allSegments(l) { return new Set(this.family(l).flatMap(o => this.lineSegments(o))); }
+  removeLine(id) { for (const l of this.family(this.lines.get(id))) { for (const k of this.lineSegments(l)) if (this.segments.has(k)) this.dropSegment(k, l.id); this.lines.delete(l.id); } this.version++; }
+  // Track removed by cutting one stop off an end station, or its whole branch back to the junction.
+  trimPlan(l, end, whole) {
+    const T = this.tree(l), gone = []; let v = end; if (T.into.has(v) && T.out.has(v)) return { T, gone };           // trains only turn back here: nothing to remove
+    for (;;) { const last = T.into.has(end), e = T.edges.find(e => !gone.includes(e) && (last ? e[1] : e[0]) === v); if (!e) break; gone.push(e); v = last ? e[0] : e[1]; if (!whole || T.edges.filter(e => !gone.includes(e) && e.includes(v)).length !== 1) break; }
+    return { T, gone };
+  }
+  trim(l, end, whole) {
+    const { T, gone } = this.trimPlan(l, end, whole), edges = T.edges.filter(e => !gone.includes(e)); if (!gone.length) { T.firstTurns.delete(end); T.lastTurns.delete(end); }
+    const left = new Set(edges.flat()); for (const t of [T.firstTurns, T.lastTurns]) for (const v of t) if (!left.has(v)) t.delete(v);
+    this.retile(this.lines.get(l.root), edges, T.firstTurns, T.lastTurns);
+  }
+  // Short runs: some trains turn back at a middle stop. side 0: they run between the first end and here; side 1: between here and the last end.
+  turnsAt(l, sid) { const T = this.tree(l); return T.into.has(sid) && T.out.has(sid) && (T.firstTurns.has(sid) || T.lastTurns.has(sid)); }
+  addTurn(l, sid, side) { const T = this.tree(l); (side ? T.firstTurns : T.lastTurns).add(sid); this.retile(this.lines.get(l.root), T.edges, T.firstTurns, T.lastTurns); }
+  // Cuts the last stop off one end. A closed loop is opened instead.
+  shorten(id, end) {
+    const l = this.lines.get(id);
+    if (l.loop) { this.dropSegment(segKey(l.stops[l.stops.length - 1], l.stops[0], l.kind), id); l.loop = false; }
+    else { const [a, b] = end === 'start' ? l.stops : l.stops.slice(-2); this.dropSegment(segKey(a, b, l.kind), id); if (end === 'start') l.stops.shift(); else l.stops.pop(); }
+    this.version++;
+  }
+  // A line may run through a station without stopping: its first service keeps { stationId: true } in `skips`.
+  // Trains always stop where any of the line's services ends, so a skipped stop that becomes an end is served.
+  isEnd(line, sid) { return this.family(line).some(o => o.stops[0] === sid || (!o.loop && o.stops[o.stops.length - 1] === sid)); }
+  calls(line, sid) { return !this.lines.get(line.root).skips?.[sid] || this.isEnd(line, sid); }
+  through(sid) { return [...this.lines.values()].filter(l => l.stops.includes(sid)); }                      // stopping or not
+  passing(sid) { return this.through(sid).filter(l => l.id === this.through(sid).find(o => o.root === l.root).id && !this.calls(l, sid)).map(l => this.lines.get(l.root)); }
+  nextCall(line, i, d) { do i = this.nextIndex(line, i, d); while (i >= 0 && !this.calls(line, line.stops[i])); return i; }
+  servicesAt(sid) { return this.through(sid).filter(l => this.calls(l, sid)); }
+  linesAt(sid) { const seen = new Set(); return this.servicesAt(sid).filter(l => !seen.has(l.root) && seen.add(l.root)); }      // branches count once
+  removeStation(id) { this.stations.delete(id); this.version++; }
+  // decks[i]: platforms on floor i. deck[line root]: the floors a line uses, main floor first. New lines take the least busy
+  // floor. Unless the player has chosen floors here (s.manual), floors no line needs go to the lines with the fewest.
+  assignDecks() {
+    for (const l of this.lines.values()) if (l.skips) for (const k in l.skips) if (!this.family(l).some(o => o.stops.includes(+k))) delete l.skips[k];      // the line no longer goes there
+    for (const s of this.stations.values()) {
+      const here = this.linesAt(s.id), ids = new Set(here.map(l => l.root)); for (const k in s.deck) if (!ids.has(+k)) delete s.deck[k];
+      for (const l of here) if (s.deck[l.root] === undefined) s.deck[l.root] = [this.freeDeck(s)];
+      this.spreadDecks(s);
+    }
+  }
+  // Size is just a label for what the station has, however it got there.
+  grade(s) { return Object.keys(STATIONS).filter(k => s.floors >= STATIONS[k].floors && s.platforms >= STATIONS[k].platforms).pop(); }
+  gradeCost(s, kind) {           // price of the parts still missing
+    const K = STATIONS[kind], U = CFG.station; let m = 0; for (let p = s.platforms; p < K.platforms; p++) m += U.platforms.cost[p]; for (let f = s.floors; f < K.floors; f++) m += U.floor.cost[f]; return m;
+  }
+  spreadDecks(s) {
+    const lines = Object.values(s.deck); if (s.manual || !lines.length) return; for (const d of lines) d.length = 1;
+    for (let i = 0; i < s.decks.length; i++) if (!this.onDeck(s, i)) lines.reduce((a, b) => b.length < a.length ? b : a).push(i);
+  }
+  // Seconds to change from one line to another here: quick if they share a floor, otherwise by stairs.
+  change(s, from, to) {
+    const C = CFG.change, a = s.deck[from], b = s.deck[to]; if (from === to || !a || !b) return C.same;
+    let gap = Infinity; for (const i of a) for (const j of b) gap = Math.min(gap, Math.abs(i - j)); return gap ? C.stairs + C.perFloor * gap : C.same;
+  }
+  onDeck(s, i) { return Object.values(s.deck).filter(d => d.includes(i)).length; }
+  freeDeck(s) { const busy = i => Object.values(s.deck).filter(d => s.manual ? d.includes(i) : d[0] === i).length - s.decks[i]; let best = 0; for (let i = 1; i < s.decks.length; i++) if (busy(i) < busy(best)) best = i; return best; }
+  // Trains spread over all the line's floors: its best floor counts in full, each other floor adds the platforms no other line needs.
+  boardSpeed(s, lineId) {
+    const P = CFG.station.platforms, on = s.deck[lineId] || [0], full = i => (1 + (s.decks[i] - 1) * P.speed) / (1 + P.share * Math.max(0, this.onDeck(s, i) - s.decks[i])), spare = i => Math.max(0, s.decks[i] - (this.onDeck(s, i) - 1)) * P.speed;
+    const best = on.reduce((a, b) => full(b) > full(a) ? b : a); return full(best) + on.reduce((m, j) => m + (j === best ? 0 : spare(j)), 0);
+  }
+  capacity(sid) { const s = this.stations.get(sid); return this.room(s?.floors || 0, s?.platforms || 0) + CFG.station.perExtraLine * Math.min(CFG.station.extraLines, Math.max(0, this.linesAt(sid).length - 1)); }
+  room(floors, platforms = 0) { const C = CFG.station, sum = (list, n) => list.slice(0, n).reduce((m, r) => m + r, 0); return C.capacity + sum(C.floor.room, floors) + sum(C.platforms.room, platforms); }
+
+  // ---- service ----
+  segment(a, b, kind) { return this.segments.get(segKey(a, b, kind)); }
+  running(line) { return this.fleet(line).running > 0; }
+  lineSpeed(line) { return this.fleet(line).speed; }          // the slowest train sets the pace for the whole line
+  rideTime(a, b, speed, stop = true, kind) { return this.segment(a, b, kind).price.length / speed + (stop ? CFG.train.dwell + CFG.train.perPassenger * 5 : 0); }
+  tripTime(line, v) {            // end to end and back, or once round a loop
+    let t = 0; const n = line.stops.length;
+    for (let i = 0; i + 1 < n; i++) t += this.rideTime(line.stops[i], line.stops[i + 1], v, this.calls(line, line.stops[i + 1]), line.kind);
+    return line.loop ? t + this.rideTime(line.stops[n - 1], line.stops[0], v, true, line.kind) : 2 * t + 2 * CFG.train.turn;
+  }
+  roundTrip(line) { return this.fleet(line).cycle; }
+  headway(line) {                // seconds between trains of this service in one direction
+    const F = this.fleet(line); return F.running ? line.loop ? F.cycle / Math.max(1, F.running / 2) : F.cycle / F.running / F.share.get(line.id) : Infinity;
+  }
+  trunkHeadway(line) { const F = this.fleet(line); return line.loop ? this.headway(line) : F.running ? F.cycle / F.running / F.trunk : Infinity; }
+  // Track capacity is in trains per second in one direction, shared by every line on that piece.
+  trackLimit(g, at = g) { return CFG.track.limit[at.level || 0] * (at.pairs || 1) / CFG.train.minGap; }
+  trackUse(g, not = null) { let u = 0; for (const r of this.roots(g.lines)) if (r !== not) { const R = this.lines.get(r), F = this.fleet(R); u += F.used * F.on.get(segKey(g.a, g.b, g.kind)) / F.cycle / (R.loop ? 2 : 1); } return u; }
+  // How many slots each piece has for a line's trains of a line's track, next to those of other lines. `levels` tries out upgrades.
+  slots(line, levels = new Map()) {
+    const F = this.fleet(line); return [...F.on].map(([key, share]) => { const g = this.segments.get(key), other = this.trackUse(g, line.root); return { key, g, other, n: Math.max(other ? 0 : 1, Math.floor((this.trackLimit(g, levels.get(key)) - other) * F.cycle * (line.loop ? 2 : 1) / share + 1e-9)) }; }).sort((a, b) => a.n - b.n);
+  }
+  maxTrains(line, levels) { return this.slots(line, levels)[0].n; }
+  // Two ways to fit more trains: 'closer' together, or another 'pair' of tracks alongside. `at` tries out a state of the track.
+  upgradeCost(g, what, at = g) { const C = CFG.track; return what === 'pair' ? (at.pairs || 1) < C.pairs ? g.price.total * TRACKS[g.kind].rate : Infinity : C.signals[at.level || 0] ?? Infinity; }
+  nextUpgrade(g, at = g) { return this.upgradeCost(g, 'closer', at) <= this.upgradeCost(g, 'pair', at) && this.upgradeCost(g, 'closer', at) < Infinity ? 'closer' : 'pair'; }      // the cheaper step
+  fits(line, type) { const F = this.fleet(line), max = this.maxTrains(line); return F.used + slotsOf(type) <= max + 1e-9 || (!F.trains.length && max >= 1); }      // a first train needs just one slot
+  // The cheapest set of track upgrades that makes room for at least one more train: { levels, cost, max }, or null.
+  raisePlan(line) {
+    const levels = new Map(), want = Math.ceil(Math.max(this.maxTrains(line), this.fleet(line).used)) + 1; let cost = 0;
+    for (;;) { const s = this.slots(line, levels)[0]; if (s.n >= want) return { levels, cost, max: s.n }; const at = levels.get(s.key) || { level: s.g.level || 0, pairs: s.g.pairs || 1 }, what = this.nextUpgrade(s.g, at), c = this.upgradeCost(s.g, what, at); if (c === Infinity) return null; cost += c; levels.set(s.key, what === 'pair' ? { ...at, pairs: at.pairs + 1 } : { ...at, level: at.level + 1 }); }
+  }
+  // Moving a whole line to another kind of track: existing track is used, its own track is converted for the difference, shared track is built anew.
+  kindPlan(line, kind) {
+    const out = []; let cost = 0; for (const key of this.allSegments(line)) { const g = this.segments.get(key), to = segKey(g.a, g.b, kind), mine = this.roots(g.lines).size === 1, how = this.segments.has(to) ? 'use' : mine ? 'convert' : 'build'; out.push({ key, to, g, how }); cost += how === 'use' ? 0 : how === 'convert' ? this.convertCost(g, kind) : g.price.total * TRACKS[kind].rate; }
+    return { list: out, cost, misfits: this.fleet(line).trains.filter(t => !TRACKS[kind].trains.includes(t.type)).length };
+  }
+  convertCost(g, kind) { return Math.max(0, TRACKS[kind].rate - TRACKS[g.kind].rate) * g.price.total * (g.pairs || 1); }
+  applyKind(line, kind) {
+    for (const { key, to, g, how } of this.kindPlan(line, kind).list) {
+      if (how === 'convert') { this.segments.delete(key); g.kind = kind; this.segments.set(to, g); continue; }
+      if (how === 'build') this.segments.set(to, { a: g.a, b: g.b, kind, level: 0, path: g.path, price: g.price, lines: new Set() });
+      for (const o of this.family(line)) if (g.lines.delete(o.id)) this.segments.get(to).lines.add(o.id);
+    }
+    for (const o of this.family(line)) o.kind = kind; this.version++;
+  }
+  // Stop index after `i` in direction d, or -1 at the end of the line.
+  nextIndex(line, i, d) { const n = line.stops.length, j = i + d; return line.loop ? (j + n) % n : j >= 0 && j < n ? j : -1; }
+
+  // Expected travel times to every station. wait[d][s]: from the platform of s to station d.
+  // ride[d][line][dir][i]: already on a train of that line leaving stop i in that direction.
+  // `feel` holds what crowding adds on each stretch, by 'line|a>b': `slow` multiplies the ride, `queue` is extra waiting to board.
+  buildRoutes() {
+    const feel = this.feel ||= new Map(), felt = (l, a, b) => feel.get(`${l.root}|${a}>${b}`);
+    const lines = [...this.lines.values()].filter(l => l.stops.length > 1 && this.running(l)), at = new Map();
+    const info = lines.map(l => ({ l, stop: l.stops.map(s => this.calls(l, s)), speed: this.lineSpeed(l), wait: this.headway(l) / 2, dirs: l.loop && l.trains.length === 1 ? [l.trains[0].dir] : [1, -1] }));
+    for (const o of info) for (const d of o.dirs) o.l.stops.forEach((s, i) => { if (!o.stop[i]) return; const j = this.nextIndex(o.l, i, d); if (!at.has(s)) at.set(s, []); at.get(s).push({ id: o.l.id, root: o.l.root, d, i, f: 1 / (2 * o.wait), queue: j < 0 ? 0 : felt(o.l, s, o.l.stops[j])?.queue || 0 }); });
+    for (const o of info) o.leg = Object.fromEntries([1, -1].map(d => [d, o.l.stops.map((s, i) => { const j = this.nextIndex(o.l, i, d); return j < 0 ? 0 : this.rideTime(s, o.l.stops[j], o.speed, o.stop[j], o.l.kind) * (felt(o.l, s, o.l.stops[j])?.slow || 1); })]));
+    const routes = new Map(), hop = new Map([...at].map(([s, list]) => [s, [...new Set(list.map(o => o.root))].map(from => [`${s}|${from}`, new Map(list.map(o => [o.root, CFG.transfer + this.change(this.stations.get(s), from, o.root)]))])]));
+    for (const dest of this.stations.keys()) {
+      const wait = new Map([[dest, 0]]), after = new Map(), ride = new Map(info.map(({ l }) => [l.id, { 1: new Array(l.stops.length).fill(Infinity), '-1': new Array(l.stops.length).fill(Infinity) }]));
+      for (let changed = true, guard = 0; changed && guard < 200; guard++) {
+        changed = false;
+        for (const { l, leg, dirs, stop } of info) for (const d of dirs) {
+          const r = ride.get(l.id)[d], n = l.stops.length;
+          for (let k = 0; k < n * (l.loop ? 2 : 1); k++) {     // walk against the direction of travel
+            const i = d === 1 ? (2 * n - 1 - k) % n : k % n, j = this.nextIndex(l, i, d);
+            if (j < 0) continue;
+            const s = l.stops[j], off = !stop[j] ? Infinity : s === dest ? 0 : after.get(`${s}|${l.root}`) ?? Infinity;
+            const v = leg[d][i] + Math.min(off, r[j]);
+            if (v < r[i] - 1e-9) { r[i] = v; changed = true; }
+          }
+        }
+        // Expected time from the platform: board the first train that beats waiting for a better one. Frequencies add up.
+        for (const [s, list] of at) {
+          if (s === dest) continue; const open = list.map(o => [ride.get(o.id)[o.d][o.i] + o.queue, o.f, o.root]).filter(o => o[0] < Infinity); if (!open.length) continue;
+          const expect = use => { use.sort((a, b) => a[0] - b[0]); let f = 0, sum = 0.5, best = Infinity; for (const [t, g] of use) { if (t >= best) break; f += g; sum += g * t; best = sum / f; } return best; };
+          const best = expect(open.slice()); if (best < (wait.get(s) ?? Infinity) - 1e-9) { wait.set(s, best); changed = true; }
+          for (const [key, walk] of hop.get(s)) { const v = expect(open.map(([t, f, r]) => [t + walk.get(r), f, r])); if (v < (after.get(key) ?? Infinity) - 1e-9) { after.set(key, v); changed = true; } }     // the same, for people changing from another line
+        }
+      }
+      routes.set(dest, { wait, ride, after });
+    }
+    this.routes = routes;
+    return routes;
+  }
+}

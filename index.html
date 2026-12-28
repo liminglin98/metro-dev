@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Metro Dev</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23fff' stroke='%23e4572e' stroke-width='3'/%3E%3C/svg%3E"><link rel="stylesheet" href="style.css"></head>
+<body class="home">
+<canvas id="map" aria-label="City map"></canvas>
+<header id="top">
+  <div class="money"><small>Budget</small><b id="money"></b></div>
+  <div class="stat"><small>Delivered</small><b id="score"></b></div>
+  <div class="stat"><small>Residents</small><b id="people"></b> <i id="more"></i></div>
+  <div class="stat wide"><small id="date"></small><div id="week"></div></div>
+  <div id="speed" role="group" aria-label="Speed"><button data-speed="0" title="Pause (Space)" aria-label="Pause"><svg viewBox="0 0 16 16"><path d="M4 3h3v10H4zM9 3h3v10H9z"/></svg></button><button data-speed="1" title="Normal (1)" aria-label="Normal speed"><svg viewBox="0 0 16 16"><path d="M5 3l8 5-8 5z"/></svg></button><button data-speed="2" title="Fast (2)" aria-label="Fast"><svg viewBox="0 0 16 16"><path d="M2 3l6 5-6 5zM8 3l6 5-6 5z"/></svg></button><button data-speed="4" title="Fastest (3)" aria-label="Fastest"><svg viewBox="0 0 16 16"><path d="M0 3l5 5-5 5zM5.5 3l5 5-5 5zM11 3l5 5-5 5z"/></svg></button></div>
+  <nav id="view" aria-label="Map view"></nav>
+  <button id="open-stats" title="Lines and stations (Tab)">Statistics</button>
+  <button id="open-menu" title="Menu (Esc)">Menu</button>
+</header>
+<div id="left"><section id="trouble" aria-label="Problems" aria-live="polite" hidden></section><section id="plans" aria-label="City projects" hidden></section><div id="alerts" aria-live="polite"></div></div>
+<nav id="lines" aria-label="Lines" hidden></nav>
+<aside id="panel" hidden></aside>
+<div id="tip" hidden></div>
+<footer id="bottom"><div id="quote" hidden></div><div id="tray" hidden></div><div id="tools"></div></footer>
+<nav id="zoom" aria-label="Zoom"></nav>
+<section id="stats" aria-label="Statistics" hidden></section>
+<div id="menu" hidden></div>
+<div id="modal" hidden></div>
+<div id="credit">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a> (ODbL)</div>
+<script type="module" src="src/main.js"></script>
+</body></html>
