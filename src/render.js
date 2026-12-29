@@ -227,7 +227,7 @@ export class Renderer {
     const four = rails ? [] : this.paths.filter(p => p.seg.pairs > 1); for (const p of four) this.stroke(p.pts, PAL.ink, w * WIDTH[p.seg.kind] + 11); for (const p of four) this.stroke(p.pts, '#ffffff', w * WIDTH[p.seg.kind] + 7.5);
     // Services of one line share track: draw each stretch once, for the busiest service on it.
     for (const p of this.paths) { if (!own.has(p.id)) own.set(p.id, []); own.get(p.id).push(p); }
-    const drawn = new Set(); for (const l of [...net.lines.values()].sort((a, b) => b.load - a.load)) {
+    const drawn = new Set(); for (const l of [...net.lines.values()].sort((a, b) => !!a.own - !!b.own || b.load - a.load)) {
       if (l.stops.length < 2) continue; const parts = own.get(l.id) || [], fresh = parts.map(p => !drawn.has(l.root + '/' + p.key)); parts.forEach(p => drawn.add(l.root + '/' + p.key));
       if (fresh.every(Boolean) && ui.layer !== 'load') todo.push([l, this.whole.get(l.id)]); else parts.forEach((p, i) => { if (fresh[i]) todo.push([l, p.pts, Math.max(this.sim.fullness(l.root, p.seg.a, p.seg.b), this.sim.fullness(l.root, p.seg.b, p.seg.a)), p.seg]); });
     }
@@ -259,7 +259,7 @@ export class Renderer {
   }
   bullet(x, y, r, color, text) { const g = this.g; g.fillStyle = color; g.strokeStyle = '#fff'; g.lineWidth = 2 / this.z; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); g.stroke(); g.fillStyle = '#fff'; g.font = `800 ${r * 1.25}px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, x, y + r * 0.08); }
   lineEnds(l, ui) {                                   // numbered bullets beyond both ends of the line
-    if (l.stops.length < 2) return; const net = this.sim.net, px = 1 / this.z, ends = l.loop ? [[l.stops[0], l.stops[1]]] : [[l.stops[0], l.stops[1]], [l.stops.at(-1), l.stops.at(-2)]];
+    if (l.own || l.stops.length < 2) return; const net = this.sim.net, px = 1 / this.z, ends = l.loop ? [[l.stops[0], l.stops[1]]] : [[l.stops[0], l.stops[1]], [l.stops.at(-1), l.stops.at(-2)]];
     const root = net.lines.get(ui.active)?.root;
     for (const [a, b] of ends) {
       if (this.ended.has(l.root + '/' + a)) continue; this.ended.add(l.root + '/' + a);      // branches ending together share one number
@@ -320,6 +320,7 @@ export class Renderer {
       g.fillStyle = t.type === 'express' ? PAL.ink : '#ffffff'; g.globalAlpha = 0.95; g.fillRect(cx + 2 * k, H / 2 - 2 * k - (H - 4 * k) * f, C - 4 * k - (front && t.type === 'express' ? 2 * k : 0), (H - 4 * k) * f); g.globalAlpha = 1;
     }
     g.fillStyle = l.color; g.fillRect(-L / 2 + k, -H / 2 - 2 * k, L - 2 * k, 2.2 * k); g.restore();
+    if (l.own && this.z > 20) { const w = 6.5 * k, ty = y - H / 2 - 10 * k; g.fillStyle = l.color; g.strokeStyle = '#fff'; g.lineWidth = 1.5 * k; g.beginPath(); g.roundRect(x - w, ty - w, 2 * w, 2 * w, 3 * k); g.fill(); g.stroke(); g.fillStyle = '#fff'; g.font = `800 ${9.5 * k}px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText([...label(l.label)][0], x, ty + 0.5 * k); }      // first letter of a rapid or short run
   }
   labels(ui) {                                        // stations first, then districts where there is room
     const g = this.g, boxes = [], A = this.area, free = (x, y, w, h) => { const b = [x - w / 2, y, x + w / 2, y + h]; if (boxes.some(o => b[0] < o[2] && b[2] > o[0] && b[1] < o[3] && b[3] > o[1])) return false; boxes.push(b); return true; };

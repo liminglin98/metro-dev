@@ -1,6 +1,6 @@
 // Turns a running game into text and back. The whole state is stored, not the list of actions, so a save still
 // opens after prices or rules change. Objects are written once each and referred to by number, since they point at each other.
-import { CFG } from './config.js';
+import { CFG, SERVICES } from './config.js';
 import { makeRng } from './rng.js';
 import { Sim } from './sim.js';
 import { Network, segKey, stationSize, trackFor } from './network.js';
@@ -47,7 +47,25 @@ export function unpackSim(data, map) {
   for (const p of sim.projects.list) p.about = PROJECTS[p.type].about;
   for (const g of sim.net.segments.values()) if (g.level > 2) { g.level = 2; g.pairs = 2; }      // a second pair used to be the third step
   if ([...sim.net.lines.values()].some(l => !l.kind)) toTracks(sim);
-  sim.wire(); sim.net.buildRoutes(); return sim;
+  if (toExtras(sim.net)) sim.refresh();
+  sim.wire(); sim.net.buildRoutes();
+  for (const t of sim.tiles) for (const k of ['stranded', 'inbound']) {      // saves from before people walked between places that share a station
+    const go = t[k].filter(p => sim.localWalk(p.at, p.work) !== null); if (go.length) { t[k] = t[k].filter(p => !go.includes(p)); for (const p of go) sim.depart(p, p.work, true); }
+  }
+  return sim;
+}
+// Saves from before extra services: a short run was one more main service that ended at a middle stop. How often each runs stays the same.
+function toExtras(net) {
+  let any = false;
+  for (const R of [...net.lines.values()].filter(l => l.id === l.root && !l.loop)) {
+    const kin = net.base(R), into = new Set(kin.flatMap(o => o.stops.slice(1))), out = new Set(kin.flatMap(o => o.stops.slice(0, -1))), part = o => into.has(o.stops[0]) || out.has(o.stops.at(-1)), short = kin.filter(part); if (!short.length) continue; any = true;
+    if (part(R)) { const o = kin.find(o => !part(o)); for (const k of ['stops', 'trains', 'load', 'rode', 'rodeLog']) [R[k], o[k]] = [o[k], R[k]]; short[short.indexOf(R)] = o; }      // the first service has to be a full one
+    const w = o => (R.weights?.[o.stops[0]] || 1) * (R.weights?.[o.stops.at(-1)] || 1), fit = v => Math.max(1, Math.min(9, v)); R.main = fit(kin.filter(o => !short.includes(o)).reduce((m, o) => m + w(o), 0));
+    for (const o of short) Object.assign(o, { own: true, type: 'short', label: SERVICES.short.name, weight: fit(w(o)), skips: Object.fromEntries(o.stops.filter(i => R.skips?.[i]).map(i => [i, true])) });
+    for (const g of net.segments.values()) for (const o of kin) g.lines.delete(o.id); for (const o of kin) for (const k of net.lineSegments(o)) net.segments.get(k).lines.add(o.id);
+    for (const k in R.weights) if (!net.isEnd(R, +k)) delete R.weights[k]; R.sent = {}; net.version++;
+  }
+  return any;
 }
 // Saves from before track existed on its own: each line's track becomes the kind most of its trains need. Trains that don't
 // fit go to the depot, and shared track gets enough capacity for the trains already on it.
@@ -62,4 +80,4 @@ function toTracks(sim) {
   net.version++; sim.refresh();
 }
 // What the list of saves shows
-export const summary = sim => ({ city: sim.map.id, day: +(sim.time / CFG.day).toFixed(2), tick: sim.tick, seed: sim.seed, delivered: sim.delivered, residents: sim.residents.length, money: Math.floor(sim.money), lines: sim.net.families, stations: sim.net.stations.size });
+export const summary = sim => ({ city: sim.map.id, map: sim.map.edition || 1, day: +(sim.time / CFG.day).toFixed(2), tick: sim.tick, seed: sim.seed, delivered: sim.delivered, residents: sim.residents.length, money: Math.floor(sim.money), lines: sim.net.families, stations: sim.net.stations.size });

@@ -1,5 +1,5 @@
 // Page, game loop and player input.
-import { CFG, CITIES, LINE_COLORS, TRACKS } from './config.js';
+import { CFG, CITIES, EDITION, mapFile, LINE_COLORS, TRACKS } from './config.js';
 import { Sim } from './sim.js';
 import { Renderer } from './render.js';
 import { UI } from './ui.js';
@@ -14,7 +14,8 @@ import { Tips } from './tips.js';
 
 const params = new URLSearchParams(location.search);
 const maps = new Map();
-async function getMap(id) { if (!CITIES[id]) id = 'chongqing'; if (!maps.has(id)) { const r = await fetch(`maps/${id}.json`); if (!r.ok) throw new Error('The map could not be loaded'); maps.set(id, await r.json()); } return maps.get(id); }
+// Games saved before the maps were enlarged stay on the small ones: their coordinates only fit there.
+async function getMap(city, edition = EDITION) { const id = mapFile(CITIES[city] ? city : 'chongqing', edition); if (!maps.has(id)) { const r = await fetch(`maps/${id}.json`); if (!r.ok) throw new Error('The map could not be loaded'); maps.set(id, await r.json()); } return maps.get(id); }
 const first = await getMap(params.get('city') || readSettings().city);
 
 // The city behind the start page: a finished network that just keeps running
@@ -41,7 +42,7 @@ class Game {
     };
     requestAnimationFrame(frame);
   }
-  reset() { this.track = 'metro'; this.redraw = false; this.kind = 'standard'; this.size = 'small'; this.tray = null; this.pull = null; this.tool = 'pan'; this.active = null; this.selected = null; this.quote = null; this.path = null; this.drawing = false; this.ghost = null; this.rubber = null; this.hover = null; this.flows = null; this.ended = false; }
+  reset() { if (this.ui) this.ui.serviceLine = null; this.track = 'metro'; this.redraw = false; this.kind = 'standard'; this.size = 'small'; this.tray = null; this.pull = null; this.tool = 'pan'; this.active = null; this.selected = null; this.quote = null; this.path = null; this.drawing = false; this.ghost = null; this.rubber = null; this.hover = null; this.flows = null; this.ended = false; }
   // Run logs: a short list in this browser, the full log on the game computer (or by download).
   newRun() { const d = new Date(), p = v => String(v).padStart(2, '0'); this.started = d.toISOString(); this.savedTo = null; this.runId = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${this.sim.seed}`; }
   pastRuns() { try { return JSON.parse(localStorage.getItem('metro-dev-runs')) || []; } catch { return []; } }
@@ -59,9 +60,9 @@ class Game {
   goHome() { this.tutorial.stop(); this.home = true; document.body.classList.add('home'); this.sim = showcase(this.map); this.view.setSim(this.sim); this.reset(); this.view.reset(); this.ui.tip(''); this.ui.toggleStats(false); this.speed = 1; this.menu.show(); }
   useMap(map) { this.map = map; useNames(map); }
   fresh() { const seed = this.seeded ? 0 : +params.get('seed'); this.seeded = true; this.enter(new Sim(this.map, seed || Math.floor(Math.random() * 1e9), this.settings.pace === 'steady' ? 'steady' : 'busy')); this.newRun(); }      // ?seed= applies to the first game
-  async newGame(city) { if (city && city !== this.map.id) this.useMap(await getMap(city)); this.change('city', this.map.id); this.fresh(); this.setSpeed(0); if (this.settings.tips) this.ui.intro(() => this.setSpeed(1)); else this.setSpeed(1); }
+  async newGame(city) { this.useMap(await getMap(city || this.map.id)); this.change('city', this.map.id); this.fresh(); this.setSpeed(0); if (this.settings.tips) this.ui.intro(() => this.setSpeed(1)); else this.setSpeed(1); }
   async learn() { const map = await getMap(LESSON.city); await this.leave(); this.useMap(map); this.enter(new Sim(map, LESSON.seed, this.settings.pace === 'steady' ? 'steady' : 'busy')); this.newRun(); this.setSpeed(0); this.tutorial.start(); }
-  restart() { if (!this.sim.over) this.leave(); this.fresh(); this.setSpeed(1); }
+  async restart() { if (!this.sim.over) this.leave(); this.useMap(await getMap(this.map.id)); this.fresh(); this.setSpeed(1); }
   leave() { if (this.home || this.sim.over || this.tutorial.on) return; this.save(); return this.saveGame(true); }      // keep the game before something replaces it
   async quit() { const kept = this.leave(); this.setSpeed(0); await kept; this.goHome(); }
   pause() { if (this.home || this.menu.open) return; this.wasOn = this.speed; this.setSpeed(0); this.menu.show(); }
@@ -76,7 +77,7 @@ class Game {
     this.writing = done; return done;
   }
   async loadGame(id) {
-    const { about, state } = await store.open(id), map = await getMap(about.city), sim = unpackSim(state, map); await this.leave(); this.useMap(map);      // opened first, so a bad save leaves the current game alone
+    const { about, state } = await store.open(id), map = await getMap(about.city, about.map || 1), sim = unpackSim(state, map); await this.leave(); this.useMap(map);      // opened first, so a bad save leaves the current game alone
     this.enter(sim); if (about.auto) { this.newRun(); this.runId = about.run; this.started = about.started; } else this.newRun(); this.setSpeed(0); this.ui.say('Loaded. Press Space to play.');
   }
   get notSaved() { return store.local ? 'The game could not be saved: this browser is out of space or does not allow it' : 'The game could not be saved: the game server did not answer'; }
@@ -198,6 +199,7 @@ class Game {
     addEventListener('keydown', e => {
       if (!document.getElementById('modal').hidden || e.target.tagName === 'INPUT') return;
       const k = e.key.toLowerCase(); if (this.menu.open) { if (k === 'escape') { e.preventDefault(); this.menu.back(); } return; }
+      if (k === 'escape' && this.ui.serviceLine != null) { e.preventDefault(); this.ui.openServices(null); return; }
       if (k === 'tab' || (k === 'escape' && !document.getElementById('stats').hidden)) { e.preventDefault(); this.ui.toggleStats(); return; }
       if (k === ' ') { e.preventDefault(); document.activeElement?.blur(); this.setSpeed(this.speed ? 0 : this.last); }
       else if ('123'.includes(k)) this.setSpeed([1, 2, 4][k - 1]);

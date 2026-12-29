@@ -93,13 +93,13 @@ export class Demand {
   }
   settle() {                     // new residents move in once there is somewhere to work
     const wait = this.pending || []; this.pending = [];
+    const free = KINDS.map(k => this.tiles.reduce((s, t) => s + Math.max(0, t[k] - t.taken[k]), 0));
     for (const home of wait) {
-      const free = KINDS.map(k => this.tiles.reduce((s, t) => s + Math.max(0, t[k] - t.taken[k]), 0));
       const kind = this.sim.rng() < free[1] / Math.max(1, free[0] + free[1]) ? 'campus' : 'jobs';
       const work = this.chooseWork(home, kind);
       if (!work) { this.pending.push(home); continue; }
       const D = CFG.demand, r = this.sim.rng;
-      home.homes++; home.coming--; work.taken[kind]++;
+      home.homes++; home.coming--; work.taken[kind]++; free[KINDS.indexOf(kind)]--;
       const am = r.range(...D.morning), pm = r.range(...D.evening);
       this.residents.push({ id: this.residents.length, home, work, kind, at: home, state: 'idle', am, pm, next: this.sim.nextTime(am), goal: null, dest: null, timer: 0 });
     }

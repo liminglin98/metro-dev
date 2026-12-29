@@ -28,7 +28,7 @@ export const TIPS = [
   { id: 'full', title: 'This line is almost full', when: sim => { const l = roots(sim).find(l => sim.busiest(l).v > 0.85); return l && line(l); },
     text: () => ['Lengthening trains is the cheapest way to carry more people, because longer trains take no extra room on the track.', 'After that, add trains, or build a second line where most people travel.'] },
   { id: 'short', title: 'Try short runs', when: sim => { const l = roots(sim).find(l => uneven(sim, l)); return l && line(l); },
-    text: () => ['This line is full in one part and nearly empty at an end. With short runs, some trains turn back early and serve only the busy part.', 'Open the line, and find Short runs near the bottom of its panel.'] },
+    text: () => ['This line is full in one part and nearly empty at an end. With short runs, some trains turn back early and serve only the busy part.', 'Open the line, press Add short runs and rapids, then choose Short run.'] },
   { id: 'track', title: 'No room for more trains', when: sim => { const l = roots(sim).find(l => sim.net.fleet(l).trains.length > 1 && sim.net.fleet(l).used + 1 > sim.net.maxTrains(l)); return l && line(l); },
     text: () => ['Track can only take so many trains, shared by all lines on it.', 'Raise train limit in the line panel lets trains run closer together, or adds a second pair of tracks.'] },
   { id: 'bus', title: 'Feeder buses reach further', when: sim => { const s = sim.day >= 5 && busStop(sim); return s && station(s); },

@@ -4,7 +4,8 @@ export const CFG = {
   weekDays: 7,
   step: 0.1,                     // simulation step
 
-  money: { start: 62, grant: 22, fare: 0.015, full: 150, gone: 600, floor: 4 },      // the weekly grant shrinks between `full` and `gone` residents, down to `floor`
+  money: { start: 62, grant: 22, fare: 0.015, full: 150, gone: 600, floor: 4,      // the weekly grant shrinks between `full` and `gone` residents, down to `floor`
+    thin: { from: 600, power: 0.4 } },      // a bigger city costs more to run: beyond `from` residents, each fare and each piece of land value pays (from / residents) ^ power
 
   cost: {
     flat: 1, river: 6, riverFixed: 5, hill: 5, hillFixed: 4,
@@ -27,7 +28,7 @@ export const CFG = {
     seats: 30, pace: 1.7, wait: 1.2,              // trips per bus per day; seconds per km; average wait
   },
   segmentLines: 4,               // lines that can share one piece of track
-  maxEnds: 3,        // maxEnds: end stations on each side of a line
+  maxEnds: 3, maxExtras: 5,        // maxEnds: end stations on each side of a line. maxExtras: services besides the main one
 
   train: { keep: 0.75, keepEnd: 1, speed: 1.6, dwell: 0.5, perPassenger: 0.05, startCars: 2, turn: 1.0, moveDelay: 30, minGap: 4 },     // keep, keepEnd: part of the even gap a train waits for at stops and at the ends of a line. minGap: signalling limit, seconds between trains
   // Track is built once and any line can run on it, but each piece only takes so many trains, counted over all its lines.
@@ -86,7 +87,7 @@ export const CFG = {
   // New towns late in a run, at real places: days of notice; km from every other district (least) and from the built-up city (most);
   // least dry neighbourhoods; share of the late pick-up in growth that each one takes from the older districts, and all of them together.
   // surplus: weeks of income in hand at which towns start to come faster, and at which they come every `fastest` days.
-  newTown: { surplus: [1, 3], fastest: 5, notice: 13, apart: 3.2, reach: 7, spots: 5, takes: 0.12, most: 0.5,
+  newTown: { surplus: [1, 3], fastest: 3, notice: 13, apart: 3.2, reach: 7, spots: 5, takes: 0.12, most: 0.5,
     town: { r: 1.4, homes: 12, jobs: 8, shops: 2, growH: 6, growJ: 4 } },
   growth: { stretch: 1.6,         // multiplies every district's opening week
     settle: 16,           // days for a new district's first homes and jobs to appear
@@ -95,9 +96,9 @@ export const CFG = {
     towns: 0,             // days between new towns once the districts run out (0: none)
     boost: 0, fade: 1, late: 0 },      // extra growth at the start, and the weeks it takes to fade; how much further apart later districts open
   // How fast a new game starts. 'steady' is everything above; 'fast' replaces these: a busy first month that then levels off.
-  paces: { steady: {}, fast: { growth: { stretch: 0.85, late: 0.5, settle: 12, accel: 0.03, boost: 3, fade: 4, surge: 0.2, towns: 10 }, projects: { first: 3.5, every: 2.7 }, pull: { land: 1 }, income: 1.1 },
+  paces: { steady: {}, fast: { growth: { stretch: 0.85, late: 0.5, settle: 12, accel: 0.03, boost: 3, fade: 4, surge: 0.2, towns: 6 }, projects: { first: 3.5, every: 2.7 }, pull: { land: 1 }, income: 1.1 },
     // What new 'fast' games use since the difficulty was tuned with the strong player; 'fast' stays for games saved before.
-    busy: { growth: { stretch: 0.85, late: 0.5, settle: 12, accel: 0.03, boost: 5, fade: 6, surge: 0.7, towns: 10 }, projects: { first: 3.5, every: 2.7 }, pull: { land: 1 }, income: 0.85 } },
+    busy: { growth: { stretch: 0.85, late: 0.5, settle: 12, accel: 0.03, boost: 5, fade: 6, surge: 0.7, towns: 6 }, projects: { first: 3.5, every: 2.7 }, pull: { land: 1 }, income: 0.85 } },
 };
 export const paced = (pace, part) => ({ ...CFG[part], ...CFG.paces[pace]?.[part] });
 // Kinds of track. Trains only run on their own kind; `rate` multiplies the price, crossings included.
@@ -108,6 +109,12 @@ export const TRACKS = {
 };
 // `slots`: room a train takes on its track (1 unless given); heavy trains need a longer gap behind them.
 // Every train on a line runs at the speed of the slowest one: they can't overtake.
+// Extra services a line can run besides its main one. keep: the part of the middle stations a new one stops at (its stops can be changed freely).
+export const SERVICES = {
+  short: { name: 'Short run', note: 'Turns back early, to serve the busy part more often' },
+  rapid: { name: 'Rapid', keep: 0.5, note: 'Stops at about half the stations' },
+  limited: { name: 'Limited express', keep: 0.2, note: 'Stops only at the most important stations' },
+};
 export const TRAINS = {
   light: { name: 'Light', cost: 2.5, car: 1.5, tint: '#7b909d', cap: 5, speed: 1.5, maxCars: 3 },
   standard: { name: 'Standard', cost: 4, car: 2, tint: '#2f5573', cap: 8, speed: 1.6, maxCars: 4 },
@@ -125,11 +132,14 @@ export const STATIONS = {
 export const LINE_COLORS = ['#e23d3d', '#1769c2', '#12905a', '#f0a000', '#8b3fb8', '#00a3b4', '#e0568f', '#7a5536', '#5a6ee0', '#7fb51e', '#3f4a52', '#c98bd9', '#8c1d2f', '#5fb7e8', '#b8860b', '#2f6b3c', '#ff7f66', '#4b2e83', '#6fc7a8', '#a8327d', '#9aa52a', '#24507a', '#d2691e', '#8795a1'];
 
 // Playable cities; each has a map in maps/, built by tools/build-map.mjs from tools/cities/.
+export const EDITION = 2;      // of the maps; 1 is the smaller set in maps/small/, for games saved on it
+export const mapFile = (city, edition) => (edition >= EDITION ? '' : 'small/') + city;
 export const CITIES = {
   chongqing: { name: 'Chongqing', zh: '重庆', note: 'Two rivers and steep ridges. Bridges and tunnels decide everything' },
   wuhan: { name: 'Wuhan', zh: '武汉', note: 'Three towns split by the Yangtze and the Han River, with lakes everywhere' },
   shanghai: { name: 'Shanghai', zh: '上海', note: 'A dense, mostly flat city. The Huangpu is the one big obstacle' },
   beijing: { name: 'Beijing', zh: '北京', note: 'Flat, with no big river in the way. Distance and crowds are the challenge' },
   hongkong: { name: 'Hong Kong', zh: '香港', note: 'Harbour, mountains and islands. Hardly any flat land' },
+  fuzhou: { name: 'Fuzhou', zh: '福州', note: 'A basin ringed by mountains. The Min River leads to the coast, with Fuqing far to the south' },
   newyork: { name: 'New York', zh: '纽约', note: 'Everyone works in Manhattan, a narrow island between two rivers' },
 };
