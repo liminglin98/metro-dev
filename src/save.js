@@ -1,6 +1,6 @@
 // Turns a running game into text and back. The whole state is stored, not the list of actions, so a save still
 // opens after prices or rules change. Objects are written once each and referred to by number, since they point at each other.
-import { CFG, SERVICES } from './config.js';
+import { TRACKS, CFG, SERVICES } from './config.js';
 import { makeRng } from './rng.js';
 import { Sim } from './sim.js';
 import { Network, segKey, stationSize, trackFor } from './network.js';
@@ -47,7 +47,11 @@ export function unpackSim(data, map) {
   for (const p of sim.projects.list) p.about = PROJECTS[p.type].about;
   for (const g of sim.net.segments.values()) if (g.level > 2) { g.level = 2; g.pairs = 2; }      // a second pair used to be the third step
   if ([...sim.net.lines.values()].some(l => !l.kind)) toTracks(sim);
-  if (toExtras(sim.net)) sim.refresh();
+  if (toExtras(sim.net)) sim.refresh(); sim.twists ||= []; sim.boons ||= [];      // saves from before twists and deals
+  if ([...sim.net.stations.values()].some(s => !s.cars)) {      // saves from before platforms had a length: long enough for the trains that stop there
+    const L = CFG.station.length; for (const s of sim.net.stations.values()) s.cars = L.cars;
+    for (const R of sim.net.lines.values()) if (R.id === R.root) { const most = Math.max(0, ...sim.net.fleet(R).trains.map(t => t.cars)); for (const o of sim.net.family(R)) for (const i of sim.net.called(o)) { const s = sim.net.stations.get(i); s.cars = Math.max(s.cars, most); } }
+  }
   sim.wire(); sim.net.buildRoutes(); if (newGround(sim)) { sim.seen = null; sim.refresh(); }
   for (const t of sim.tiles) for (const k of ['stranded', 'inbound']) {      // saves from before people walked between places that share a station
     const go = t[k].filter(p => sim.localWalk(p.at, p.work) !== null); if (go.length) { t[k] = t[k].filter(p => !go.includes(p)); for (const p of go) sim.depart(p, p.work, true); }
@@ -85,7 +89,7 @@ function toTracks(sim) {
   for (const R of roots) {
     const kin = net.family(R), count = { metro: 0.5 }; for (const o of kin) for (const t of o.trains) count[trackFor(t.type)] = (count[trackFor(t.type)] || 0) + 1; const kind = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
     for (const o of kin) { o.kind = kind; for (const key of net.lineSegments(o)) { const g = old.get(key.split(':')[0]); if (!net.segments.has(key)) net.segments.set(key, { a: g.a, b: g.b, kind, level: 0, path: g.path, price: g.price, lines: new Set() }); const n = net.segments.get(key); n.lines.add(o.id); n.level = Math.max(n.level, Math.min(2, R.signals || 0)); } }
-    delete R.signals; net.version++; for (const t of kin.flatMap(o => o.trains)) if (trackFor(t.type) !== kind) sim.toDepot(R, t);
+    delete R.signals; net.version++; for (const t of kin.flatMap(o => o.trains)) if (!TRACKS[kind].trains.includes(t.type)) sim.toDepot(R, t);
   }
   net.version++; for (const g of net.segments.values()) { while (g.level < 2 && net.trackUse(g) > net.trackLimit(g) + 1e-9) g.level++; if (net.trackUse(g) > net.trackLimit(g) + 1e-9) g.pairs = 2; }
   net.version++; sim.refresh();

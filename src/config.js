@@ -5,7 +5,7 @@ export const CFG = {
   step: 0.1,                     // simulation step
 
   money: { start: 62, grant: 22, fare: 0.015, full: 150, gone: 600, floor: 4,      // the weekly grant shrinks between `full` and `gone` residents, down to `floor`
-    thin: { from: 600, power: 0.4 } },      // a bigger city costs more to run: beyond `from` residents, each fare and each piece of land value pays (from / residents) ^ power
+    thin: { from: 600, power: 0.3 } },      // a bigger city costs more to run: beyond `from` residents, each fare and each piece of land value pays (from / residents) ^ power
 
   cost: {
     flat: 1, river: 6, riverFixed: 5, hill: 5, hillFixed: 4,
@@ -22,7 +22,11 @@ export const CFG = {
     snap: 0.35,                  // a station placed this close to a line joins it
     floor: { cost: [6, 10, 16], room: [18, 8, 4] },     // extra underground floors: each adds less waiting room than the last
     platforms: { cost: [4, 5, 6, 8, 10, 13, 16, 20], max: 3, speed: 1, share: 0.35, room: [6, 4, 2] },   // max is per floor, each with two tracks, one per direction. cost: each extra one at a station costs more than the last. room: waiting space from the station's first extra ones. Each extra one adds 100% boarding speed; each line beyond the platforms on its floor slows boarding by 35%
+    length: { cars: 3, cost: [1.5, 2.5], room: [3, 3] },     // platforms of a new station take trains of `cars` cars; each step is one car more. Cars that don't fit where a train stops stay empty
   },
+  // Malls at big stations. Each step needs a station of at least this size. The shops draw trips to the neighbourhood next to the
+  // station, and each shopper who gets off here pays `rent` fares. `trips`: how much likelier each step makes a trip to any shops, up to `most`.
+  mall: { needs: ['hub', 'interchange', 'grand'], cost: [18, 30, 45], shops: 60, rent: 3, trips: 0.05, most: 0.25 },
   feeder: {                      // connector buses: people beyond walking range can reach the station
     cost: 4, weekly: 1.5, max: 3, reach: 2.7,     // price and weekly fee per bus; km
     seats: 30, pace: 1.7, wait: 1.2,              // trips per bus per day; seconds per km; average wait
@@ -30,7 +34,7 @@ export const CFG = {
   segmentLines: 4,               // lines that can share one piece of track
   maxEnds: 3, maxExtras: 5,        // maxEnds: end stations on each side of a line. maxExtras: services besides the main one
 
-  train: { keep: 0.75, keepEnd: 1, speed: 1.6, dwell: 0.5, perPassenger: 0.05, startCars: 2, turn: 1.0, moveDelay: 30, minGap: 4 },     // keep, keepEnd: part of the even gap a train waits for at stops and at the ends of a line. minGap: signalling limit, seconds between trains
+  train: { keep: 0.75, keepEnd: 1, speed: 1.6, dwell: 0.5, perPassenger: 0.05, startCars: 2, turn: 1.0, behind: 0.15, moveDelay: 30, minGap: 4 },     // keep, keepEnd: part of the even gap a train waits for at stops and at the ends of a line. minGap: signalling limit, seconds between trains. behind: km a faster train keeps to the one it is stuck behind
   // Track is built once and any line can run on it, but each piece only takes so many trains, counted over all its lines.
   // Levels: closer signals twice, then a second track (which costs as much as the first). `limit`: capacity at each level.
   track: { limit: [1, 1.25, 1.55], signals: [3, 6], pairs: 2, near: 1.15, detour: 1.4, most: 1.8 },     // limit: with trains closer together, per pair of tracks; a second pair costs the full price again. a new line follows existing track that is at most `near` times as long as direct track, or `detour` times if that avoids a crossing; the player can choose it up to `most`
@@ -105,11 +109,12 @@ export const paced = (pace, part) => ({ ...CFG[part], ...CFG.paces[pace]?.[part]
 // Kinds of track. Trains only run on their own kind; `rate` multiplies the price, crossings included.
 export const TRACKS = {
   light: { name: 'Light', rate: 0.7, trains: ['light'], note: 'Cheap, for quiet areas' },
-  metro: { name: 'Metro', rate: 1, trains: ['standard', 'heavy'], note: 'For the busy core' },
+  metro: { name: 'Metro', rate: 1, trains: ['standard', 'heavy', 'light'], note: 'For the busy core' },
   fast: { name: 'Fast', rate: 1.5, trains: ['express'], note: 'For long distances' },
 };
 // `slots`: room a train takes on its track (1 unless given); heavy trains need a longer gap behind them.
-// Every train on a line runs at the speed of the slowest one: they can't overtake.
+// `doors`: how many times faster people get on and off. Trains that share the same services run at the speed of the slowest one;
+// a service can be given a kind of train of its own, which then keeps its own speed (see Network.pools).
 // Extra services a line can run besides its main one. keep: the part of the middle stations a new one stops at (its stops can be changed freely).
 export const SERVICES = {
   short: { name: 'Short run', note: 'Turns back early, to serve the busy part more often' },
@@ -117,9 +122,9 @@ export const SERVICES = {
   limited: { name: 'Limited express', keep: 0.2, note: 'Stops only at the most important stations' },
 };
 export const TRAINS = {
-  light: { name: 'Light', cost: 2.5, car: 1.5, tint: '#7b909d', cap: 5, speed: 1.5, maxCars: 3 },
+  light: { name: 'Light', cost: 2.5, car: 1.5, tint: '#7b909d', cap: 6, speed: 1.5, maxCars: 4 },
   standard: { name: 'Standard', cost: 4, car: 2, tint: '#2f5573', cap: 8, speed: 1.6, maxCars: 4 },
-  heavy: { name: 'Heavy', cost: 9, car: 4, slots: 1.5, tint: '#17252f', cap: 13, speed: 1.3, maxCars: 5 },
+  heavy: { name: 'Heavy', cost: 8, car: 3, slots: 1.25, doors: 2, tint: '#17252f', cap: 13, speed: 1.4, maxCars: 5 },
   express: { name: 'Express', cost: 8, car: 3.5, tint: '#f2b705', cap: 7, speed: 2.5, maxCars: 4 },
 };
 // Station sizes: what a station needs to count as each. Build one outright or upgrade to it, for the same total price.

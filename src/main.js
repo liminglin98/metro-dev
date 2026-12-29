@@ -11,6 +11,7 @@ import { store } from './store.js';
 import { Sound, soundFor } from './sound.js';
 import { LESSON, Tutorial } from './tutorial.js';
 import { Tips } from './tips.js';
+import { TWISTS } from './deals.js';
 
 const params = new URLSearchParams(location.search);
 const maps = new Map();
@@ -59,10 +60,10 @@ class Game {
   enter(sim) { this.tutorial.stop(); this.home = false; document.body.classList.remove('home'); this.menu.hide(); this.sim = sim; this.dayKept = sim.day; this.view.setSim(sim); this.reset(); this.view.reset(); this.layer = 'city'; this.ui.toggleStats(false); this.ui.translate(); }
   goHome() { this.tutorial.stop(); this.home = true; document.body.classList.add('home'); this.sim = showcase(this.map); this.view.setSim(this.sim); this.reset(); this.view.reset(); this.ui.tip(''); this.ui.toggleStats(false); this.speed = 1; this.menu.show(); }
   useMap(map) { this.map = map; useNames(map); }
-  fresh() { const seed = this.seeded ? 0 : +params.get('seed'); this.seeded = true; this.enter(new Sim(this.map, seed || Math.floor(Math.random() * 1e9), this.settings.pace === 'steady' ? 'steady' : 'busy')); this.newRun(); }      // ?seed= applies to the first game
-  async newGame(city) { this.useMap(await getMap(city || this.map.id)); this.change('city', this.map.id); this.fresh(); this.setSpeed(0); if (this.settings.tips) this.ui.intro(() => this.setSpeed(1)); else this.setSpeed(1); }
+  fresh(twists = []) { const seed = this.seeded ? 0 : +params.get('seed'); this.seeded = true; this.enter(new Sim(this.map, seed || Math.floor(Math.random() * 1e9), this.settings.pace === 'steady' ? 'steady' : 'busy', twists)); this.newRun(); }      // ?seed= applies to the first game
+  async newGame(city, twists = []) { this.useMap(await getMap(city || this.map.id)); this.change('city', this.map.id); this.fresh(twists); if (twists.length) this.ui.say(`Twists: ${twists.map(k => TWISTS[k].name).join(', ')}`); this.setSpeed(0); if (this.settings.tips) this.ui.intro(() => this.setSpeed(1)); else this.setSpeed(1); }
   async learn() { const map = await getMap(LESSON.city); await this.leave(); this.useMap(map); this.enter(new Sim(map, LESSON.seed, this.settings.pace === 'steady' ? 'steady' : 'busy')); this.newRun(); this.setSpeed(0); this.tutorial.start(); }
-  async restart() { if (!this.sim.over) this.leave(); this.useMap(await getMap(this.map.id)); this.fresh(); this.setSpeed(1); }
+  async restart() { if (!this.sim.over) this.leave(); this.useMap(await getMap(this.map.id)); this.fresh(this.sim.twists); this.setSpeed(1); }
   leave() { if (this.home || this.sim.over || this.tutorial.on) return; this.save(); return this.saveGame(true); }      // keep the game before something replaces it
   async quit() { const kept = this.leave(); this.setSpeed(0); await kept; this.goHome(); }
   pause() { if (this.home || this.menu.open) return; this.wasOn = this.speed; this.setSpeed(0); this.menu.show(); }
@@ -108,8 +109,10 @@ class Game {
     for (const e of this.sim.events.splice(0)) {
       if (e.type === 'crowd') this.sound.play('crowd'); else if (e.type === 'week') this.sound.play('week'); else if (['project', 'town', 'district'].includes(e.type)) this.sound.play('news');
       if (e.type === 'crowd' && this.settings.alarm && this.speed) this.setSpeed(0);
-      if (e.type === 'week') { this.save(); this.ui.say(`New week: grant +${e.data.grant}. Last week's fares: ${e.data.fares.toFixed(1)}${e.data.land >= 0.1 ? `, land value: ${e.data.land.toFixed(1)}` : ''}${e.data.fees ? `. Feeder buses: -${e.data.fees}` : ''}`); }
+      if (e.type === 'week') { this.save(); this.ui.say(`New week: grant +${e.data.grant}. Last week's fares: ${e.data.fares.toFixed(1)}${e.data.land >= 0.1 ? `, land value: ${e.data.land.toFixed(1)}` : ''}${e.data.rent >= 0.1 ? `. Mall rent: ${e.data.rent.toFixed(1)}` : ''}${e.data.fees ? `. Feeder buses: -${e.data.fees}` : ''}`); }
       if (e.type === 'project') { const { p, what } = e.data; this.ui.say({ planned: `Announced: ${p.name.toLowerCase()} at ${both({ name: p.place, zh: p.zh })}`, open: `${p.name} at ${p.place} is open.${p.paid ? ` The city paid you ${p.paid} for serving it on time` : p.lasts ? '' : ' No station was serving it, so no bonus'}`, over: `The ${p.name.toLowerCase()} at ${p.place} has ended` }[what], false, p); }
+      if (e.type === 'deal' && !this.tutorial.on) { this.sound.play('news'); if (this.speed && !this.quote && !this.drawing && !this.pull && !this.menu.open) this.ui.deals(); }
+      if (e.type === 'tight') this.ui.say(`Some cars of ${e.data.name} stay empty: a station it stops at has short platforms`);
       if (e.type === 'town') this.ui.say(`New town planned: ${both(e.data.c)}. It opens in ${CFG.newTown.notice} days${e.data.rich ? '. The city has a budget surplus, so it plans new towns faster' : ''}`, false, e.data.c);
       if (e.type === 'district') this.ui.say(`${both(e.data)} is starting to grow`, false, e.data);
     }

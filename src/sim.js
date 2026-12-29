@@ -7,21 +7,23 @@ import { Network, segKey, slotsOf, trackFor } from './network.js';
 import { Demand } from './demand.js';
 import { Projects } from './projects.js';
 import { planCity } from './plan.js';
+import { DEALS, DEAL_DAYS, TWISTS, offer } from './deals.js';
 
 // Player actions. Each successful one is recorded, so a run can be replayed from its log.
-const ACTIONS = ['buildStation', 'removeStation', 'buildLine', 'rerouteLine', 'setStop', 'upgradeStation', 'upgradeTo', 'setDeck', 'toggleDeck', 'autoDecks', 'feeder', 'shortenLine', 'trimLine', 'setShare', 'removeLine', 'buyTrain', 'addCar', 'sellTrain', 'moveTrain', 'storeTrain', 'deployTrain', 'sellStored', 'raiseLimit', 'buildTrack', 'removeTrack', 'clearTracks', 'upgradeTrack', 'convertTrack', 'setKind', 'addTurn', 'addService', 'setService', 'setWeight', 'removeService'];
+const ACTIONS = ['buildStation', 'removeStation', 'buildLine', 'rerouteLine', 'setStop', 'upgradeStation', 'upgradeTo', 'setDeck', 'toggleDeck', 'autoDecks', 'feeder', 'shortenLine', 'trimLine', 'setShare', 'removeLine', 'buyTrain', 'addCar', 'sellTrain', 'moveTrain', 'storeTrain', 'deployTrain', 'sellStored', 'raiseLimit', 'buildTrack', 'removeTrack', 'clearTracks', 'upgradeTrack', 'convertTrack', 'setKind', 'addTurn', 'addService', 'setService', 'setWeight', 'removeService', 'setTrain', 'lengthenStation', 'lengthenPlatforms', 'takeDeal', 'buildMall', 'closeMall'];
 const no = msg => ({ ok: false, msg }), yes = (extra = {}) => ({ ok: true, ...extra });
 
 export class Sim {
-  constructor(map, seed = 1, pace = 'steady') {
+  constructor(map, seed = 1, pace = 'steady', twists = []) {
+    this.twists = twists.filter(k => TWISTS[k]); this.boons = [];
     this.map = map; this.seed = seed; this.start = pace; this.rng = makeRng(seed);
     this.terrain = new Terrain(map); this.net = new Network(this.terrain);
-    this.time = 0; this.day = 0; this.money = CFG.money.start; this.delivered = 0; this.bused = 0;
+    this.time = 0; this.day = 0; this.money = CFG.money.start + this.twists.reduce((m, k) => m + (TWISTS[k].money || 0), 0); this.delivered = 0; this.bused = 0;
     this.over = null; this.events = []; this.seen = -1; this.cache = new Map(); this.spent = 0;
     this.week = { fares: 0, delivered: 0, land: 0, led: 0 }; this.led = 0; this.history = []; this.days = []; this.inService = new Set();
     this.net.buildRoutes();
     this.plan = planCity(map, seed, pace); this.demand = new Demand(this); this.demand.start(); this.projects = new Projects(this); this.net.region = this.demand.region(0);
-    this.tick = 0; this.depot = []; this.flow = new Map(); this.actions = []; this.warnings = []; this.wire();
+    this.tick = 0; this.depot = []; this.flow = new Map(); this.actions = []; this.warnings = []; this.tally(); this.wire();
   }
   wire() {                       // record every successful player action
     let inside = false;
@@ -38,7 +40,7 @@ export class Sim {
   // ---- routes between neighbourhoods ----
   refresh() {
     if (this.seen === this.net.version) return;
-    this.seen = this.net.version; this.cache.clear(); this.net.assignDecks(); this.net.buildRoutes();
+    this.seen = this.net.version; this.cache.clear(); this.net.assignDecks(); this.net.buildRoutes(); this.fitCars();
     for (const t of this.tiles) {
       t.access = [];
       for (const s of this.net.stations.values()) {
@@ -54,6 +56,13 @@ export class Sim {
       for (const p of q) if (this.net.routes.get(p.goal)?.wait.has(s.id)) s.queue.push(p); else this.lost(p);
     }
   }
+  fitCars() {
+    for (const R of this.net.lines.values()) {
+      if (R.id !== R.root || R.stops.length < 2) continue; const trains = this.net.fleet(R).trains, fits = new Map(); for (const t of trains) { if (!fits.has(t.type)) fits.set(t.type, this.net.fitFor(R, t.type)); t.fit = fits.get(t.type); }
+      const tight = trains.some(t => t.fit < t.cars); if (tight && !R.tight) this.emit('tight', R); R.tight = tight;
+    }
+  }
+  growable(l) { return this.net.fleet(l).trains.filter(t => t.cars < Math.min(TRAINS[t.type].maxCars, this.net.fitFor(l, t.type))).sort((a, b) => a.cars - b.cars); }      // trains that can take another car, shortest first
   retry() { const stuck = this.tiles.flatMap(t => [...t.stranded.splice(0), ...t.inbound.splice(0)]); for (const p of stuck) this.depart(p, p.work, true); }
   walkBlocked(s, t) { s.walls ||= new Map(); if (!s.walls.has(t.id)) s.walls.set(t.id, this.terrain.blocked(s.x, s.y, t.x, t.y)); return s.walls.get(t.id); }
   bestRoute(a, b, onFoot = false) {   // onFoot: without feeder buses
@@ -110,15 +119,45 @@ export class Sim {
     }
     this.bus(p);
   }
+  // ---- deals and twists, see deals.js ----
+  tally() { const m = {}; for (const { fx = {} } of [...this.twists.map(k => TWISTS[k]), ...this.boons.map(b => DEALS[b.id])]) for (const k in fx) m[k] = (m[k] ?? 1) * fx[k]; this.net.cuts = m; this.net.version++; }
+  rate(k) { return this.net.cut(k); }
+  trainCost(type) { return TRAINS[type].cost * this.rate('train'); }
+  carCost(type) { return TRAINS[type].car * this.rate('train'); }
+  gift(type, n) { for (let i = 0; i < n; i++) this.depot.push({ id: this.net.nextTrain++, type, cars: CFG.train.startCars, pax: [], delay: 0, stored: this.time - CFG.train.moveDelay }); }
+  deals(day) {                   // once a day: deals end, and every two weeks there is a new offer
+    if (this.boons.some(b => b.until <= day)) { this.boons = this.boons.filter(b => !(b.until <= day)); this.tally(); }
+    if (day % DEAL_DAYS) return; this.offer = { day, list: offer(this, day) }; this.offered = this.offer.list.map(o => o.id); this.emit('deal', this.offer);
+  }
+  takeDeal(i) {
+    const o = this.offer?.list[i]; if (!o) return no('This offer has ended'); const D = DEALS[o.id]; this.offer = null; D.give?.(this, o.n);
+    if (D.fx) { this.boons.push({ id: o.id, n: o.n, until: D.days ? this.day + D.days : Infinity, uses: D.uses || 0 }); this.tally(); this.refresh(); } return yes({ deal: o });
+  }
+  opened() { const b = this.boons.find(b => b.uses); if (b && !--b.uses) { this.boons.splice(this.boons.indexOf(b), 1); this.tally(); } }      // a new line has used up a free opening
   get income() { return CFG.paces[this.start]?.income || 1; }      // multiplies grant and fares
   get yield() { const T = CFG.money.thin; return Math.min(1, (T.from / Math.max(1, this.residents.length)) ** T.power); }      // what is left of a fare or land value after running costs
   get grant() { const M = CFG.money, k = (M.gone - this.residents.length) / (M.gone - M.full); return Math.round(Math.max(M.floor, M.grant * Math.min(1, k)) * this.income); }
-  landValue(units) { const m = units * paced(this.start, 'pull').land * this.yield; this.led += units; this.week.led += units; this.week.land += m; this.money += m; }
+  landValue(units) { const m = units * paced(this.start, 'pull').land * this.yield * this.rate('land'); this.led += units; this.week.led += units; this.week.land += m; this.money += m; }
   feederSeats(s) { return s.buses * CFG.feeder.seats; }
   served(t) { return t.access.some(a => this.inService.has(a.s)); }
   bus(p) { p.state = 'bus'; p.goal = null; p.timer = Math.hypot(p.at.x - p.dest.x, p.at.y - p.dest.y) * CFG.busPace; this.bused++; }
   lost(p) { p.state = 'bus'; p.goal = null; p.timer = CFG.day * 0.2; }       // the line vanished under them
+  // ---- malls ----
+  get fare() { return CFG.money.fare * this.income * this.yield * this.rate('fare'); }
+  mallSpot(s) { return this.tiles[s.mallAt] || this.tiles.filter(t => t.access.some(a => a.s === s.id && !a.feed)).sort((a, b) => Math.hypot(a.x - s.x, a.y - s.y) - Math.hypot(b.x - s.x, b.y - s.y))[0]; }
+  mallCost(s) { return (CFG.mall.cost[s.mall || 0] ?? Infinity) * this.rate('station'); }
+  mallNeeds(s) { const k = CFG.mall.needs[s.mall || 0], K = STATIONS[k]; return !k || s.floors >= K.floors && s.platforms >= K.platforms ? null : K; }      // the size it still has to reach
+  get outings() { let n = 0; for (const s of this.net.stations.values()) n += s.mall || 0; return Math.min(CFG.mall.most, n * CFG.mall.trips); }
+  buildMall(id) {
+    const s = this.net.stations.get(id), c = s ? this.mallCost(s) : Infinity; if (c === Infinity) return no('Already the biggest mall'); const K = this.mallNeeds(s); if (K) return no(`Needs a station of size ${K.name}`);
+    const t = this.mallSpot(s); if (!t) return no('No neighbourhood within walking distance'); if (!this.pay(c)) return no('Not enough money');
+    s.mall = (s.mall || 0) + 1; s.mallAt = t.id; s.mallPaid = (s.mallPaid || 0) + c; s.shop ||= { n: 0, rent: 0, last: null }; t.shops += CFG.mall.shops; return yes();
+  }
+  closeMall(id) {
+    const s = this.net.stations.get(id); if (!s?.mall) return no('No mall here'); this.tiles[s.mallAt].shops -= s.mall * CFG.mall.shops; this.money += s.mallPaid * CFG.refund; s.mall = 0; s.mallPaid = 0; delete s.mallAt; delete s.shop; return yes();
+  }
   arrive(p) {
+    if (p.shopping && p.goal != null) { const s = this.net.stations.get(p.goal); if (s?.mall && p.dest.id === s.mallAt) { const rent = this.fare * CFG.mall.rent; this.money += rent; this.week.rent = (this.week.rent || 0) + rent; s.shop.n++; s.shop.rent += rent; } }
     p.at = p.dest; p.state = 'idle'; p.goal = null;
     if (p.visitor) { if (p.at === p.home) p.gone = true; else p.next = this.time + CFG.projects.stay * CFG.day; return; }
     if (p.at === p.home) p.next = this.nextTime(p.am);
@@ -128,12 +167,13 @@ export class Sim {
   think(p) {                     // an idle resident whose next departure is due
     if (p.visitor) return this.depart(p, p.home);
     if (p.at === p.home) {
+      if (!this.weekend && this.twists.some(k => TWISTS[k].drive && this.rng() < TWISTS[k].drive)) { p.next = this.nextTime(p.am); return; }      // goes by car today
       if (!this.weekend) { p.shopping = false; this.depart(p, p.work, true); return; }
       p.next = this.nextTime(p.am);
-      if (this.rng() < CFG.demand.weekendTrip) { const s = this.demand.chooseShop(p.at); if (s && (this.bestRoute(p.at, s) || Math.hypot(s.x - p.at.x, s.y - p.at.y) < CFG.walkTrip)) { p.shopping = true; this.depart(p, s); } }
+      if (this.rng() < CFG.demand.weekendTrip + this.outings) { const s = this.demand.chooseShop(p.at); if (s && (this.bestRoute(p.at, s) || Math.hypot(s.x - p.at.x, s.y - p.at.y) < CFG.walkTrip)) { p.shopping = true; this.depart(p, s); } }
       return;
     }
-    if (!p.shopping && !this.weekend && this.rng() < (this.projects.festival ? CFG.demand.festival : CFG.demand.eveningShop)) { const s = this.demand.chooseShop(p.at); if (s && this.bestRoute(p.at, s)) { p.shopping = true; this.depart(p, s); return; } }
+    if (!p.shopping && !this.weekend && this.rng() < (this.projects.festival ? CFG.demand.festival : CFG.demand.eveningShop) + this.outings) { const s = this.demand.chooseShop(p.at); if (s && this.bestRoute(p.at, s)) { p.shopping = true; this.depart(p, s); return; } }
     p.shopping = false; this.depart(p, p.home);
   }
   strandCap(t) { return CFG.tile.stranded + (t.hall || 0); }      // a rail station or airport has a hall to wait in
@@ -158,10 +198,10 @@ export class Sim {
   }
 
   // ---- trains ----
-  placeTrain(line, t, i = 0) { t.at = line.stops[Math.min(i, line.stops.length - 1)]; t.to = null; t.dist = 0; t.timer = CFG.train.dwell; t.left = null; t.idle = 0; }
+  placeTrain(line, t, i = 0) { t.at = line.stops[Math.min(i, line.stops.length - 1)]; t.to = null; t.dist = 0; t.timer = CFG.train.dwell; t.left = null; t.idle = 0; t.from = null; }
   // After a line changes shape, keep trains where they are if their track still exists.
   fixTrains(line) {
-    const kin = this.net.family(line), ok = (l, t) => { const i = l.stops.indexOf(t.at); return i >= 0 && (t.to == null || l.stops[this.net.nextIndex(l, i, t.dir)] === t.to); }; Object.assign(this.net.lines.get(line.root), { lastOut: {}, leg: 0 });
+    const kin = this.net.family(line), ok = (l, t) => { const i = l.stops.indexOf(t.at); return i >= 0 && (t.to == null || l.stops[this.net.nextIndex(l, i, t.dir)] === t.to); }; Object.assign(this.net.lines.get(line.root), { lastOut: {}, leg: 0, legs: {} });
     for (const l of kin) for (const t of [...l.trains]) {
       if (ok(l, t)) continue; const o = kin.find(o => ok(o, t)); if (o) { l.trains.splice(l.trains.indexOf(t), 1); o.trains.push(t); continue; }
       const at = kin.find(o => o.stops.includes(t.at)) || kin.find(o => o.stops.includes(t.to)) || l; l.trains.splice(l.trains.indexOf(t), 1); at.trains.push(t);
@@ -172,30 +212,32 @@ export class Sim {
   // Counted for each direction on its own, or one end could get all the rapids and the other all the locals.
   dispatch(line, t) {
     const F = this.net.fleet(line); if (F.kin.length < 2) return line; const R = this.net.lines.get(line.root), sent = R.sent ||= {}, n = o => sent[o.id + ':' + t.dir] || 0;
-    const o = F.kin.filter(o => !o.loop === !line.loop && (o.loop || t.dir === 1 ? o.stops[0] : o.stops[o.stops.length - 1]) === t.at).sort((a, b) => (n(a) + 1) / F.share.get(a.id) - (n(b) + 1) / F.share.get(b.id))[0]; if (!o) return line;
+    const mix = [...(F.of || [])].join(); if ((R.sentFor || '') !== mix) { for (const k in sent) delete sent[k]; R.sentFor = mix; }      // other services take turns now: start counting afresh
+    const o = F.kin.filter(o => (!F.of || F.of.get(o.id) === F.home(t.type)) && !o.loop === !line.loop && (o.loop || t.dir === 1 ? o.stops[0] : o.stops[o.stops.length - 1]) === t.at).sort((a, b) => (n(a) + 1) / F.share.get(a.id) - (n(b) + 1) / F.share.get(b.id))[0]; if (!o) return line;
     sent[o.id + ':' + t.dir] = n(o) + 1; if (o !== line) { line.trains.splice(line.trains.indexOf(t), 1); o.trains.push(t); } return o;
   }
   unload(line, t) {
     const turned = !line.loop && this.net.nextIndex(line, line.stops.indexOf(t.at), t.dir) < 0;
     if (turned) { t.dir = -t.dir; t.timer += CFG.train.turn; } const free = turned || line.loop && t.at === line.stops[0]; if (free) line = this.dispatch(line, t);      // on a loop, services take turns where the ring starts
-    const from = line, to = free && this.wanted(line); if (to) { line.trains.splice(line.trains.indexOf(t), 1); to.trains.push(t); t.delay = this.net.tripTime(from, this.net.lineSpeed(from)) / (from.loop ? 4 : 2); this.net.version++; }      // runs there empty
+    const from = line, to = free && this.wanted(line, t); if (to) { line.trains.splice(line.trains.indexOf(t), 1); to.trains.push(t); t.delay = this.net.tripTime(from, this.net.lineSpeed(from)) / (from.loop ? 4 : 2); this.net.version++; }      // runs there empty
     const i = line.stops.indexOf(t.at), s = this.net.stations.get(t.at), stay = [], was = t.pax.length;
     for (const p of t.pax) {
-      if (p.goal === t.at) { p.state = 'egress'; p.timer = p.egress; s.served++; s.off++; this.delivered++; this.week.delivered++; const fare = CFG.money.fare * this.income * this.yield; this.money += fare; this.week.fares += fare; continue; }
+      if (p.goal === t.at) { p.state = 'egress'; p.timer = p.egress; s.served++; s.off++; this.delivered++; this.week.delivered++; const fare = this.fare; this.money += fare; this.week.fares += fare; continue; }
       const R = this.net.routes.get(p.goal), on = (to ? undefined : R?.ride.get(line.id)?.[t.dir][i]) ?? Infinity, off = R?.after.get(`${t.at}|${line.root}`) ?? Infinity;
       if (on === Infinity && off === Infinity) this.lost(p);
       else if (off < on) { p.state = 'wait'; p.via = line.root; p.since = this.time; s.queue.push(p); s.changed = (s.changed || 0) + 1; }
       else stay.push(p);
     }
-    t.pax = stay; t.timer += this.boarding(s, was - stay.length, line.root); return line;
+    t.pax = stay; t.timer += this.boarding(s, was - stay.length, line.root, t); return line;
   }
   // A service that shares no end station with this one and is short of trains, while this one has too many.
-  wanted(line) {
-    const { groups } = this.net.fleet(line); if (groups.length < 2) return null; const has = g => g.kin.reduce((m, o) => m + o.trains.length, 0), mine = groups.find(g => g.kin.includes(line)); if (!mine || has(mine) <= mine.n) return null;
-    const g = groups.find(g => has(g) < g.n); return g ? g.kin.reduce((a, b) => b.trains.length < a.trains.length ? b : a) : null;
+  // Also moves a train off a service that is meant for another kind of train.
+  wanted(line, t) {
+    const F = this.net.fleet(line), pool = F.home?.(t.type), groups = F.of ? F.groups.filter(g => g.pool === pool) : F.groups, right = !F.of || F.of.get(line.id) === pool; if (right && groups.length < 2) return null; const has = g => g.kin.reduce((m, o) => m + o.trains.length, 0), mine = groups.find(g => g.kin.includes(line)); if (right && (!mine || has(mine) <= mine.n)) return null;
+    const g = groups.find(g => has(g) < g.n) || (right ? null : groups[0]); return g ? g.kin.reduce((a, b) => b.trains.length < a.trains.length ? b : a) : null;
   }
-  capOf(t) { return t.cars * TRAINS[t.type].cap; }
-  boarding(s, n, lineId) { return n * CFG.train.perPassenger / this.net.boardSpeed(s, lineId); }
+  capOf(t) { return Math.min(t.cars, t.fit || t.cars) * TRAINS[t.type].cap; }      // fit: cars that fit the platforms, see Network.fitFor
+  boarding(s, n, lineId, t) { return n * CFG.train.perPassenger / (TRAINS[t?.type]?.doors || 1) / this.net.boardSpeed(s, lineId); }
   load(line, t) {
     const i = line.stops.indexOf(t.at), s = this.net.stations.get(t.at), cap = this.capOf(t), was = t.pax.length;
     if (t.delay > 0 || !s.queue.length || !this.net.calls(line, t.at)) return 0;
@@ -214,32 +256,52 @@ export class Sim {
   }
   // Direction for a train that starts from the first station: on a loop, the one with fewer trains.
   wayRound(line, t) { return line.loop && this.net.ringTrains(line).filter(o => o !== t && o.delay <= 0).reduce((m, o) => m + o.dir, 0) > 0 ? -1 : 1; }
+  // Overtaking. Along a single pair of tracks nobody passes the train ahead, whatever its line. That takes a station with a spare
+  // platform (Network.canPass), or a stretch with two pairs. Trains that turn back at a station stand clear of the others there.
+  // `moving`: trains by stretch and direction, `standing`: by station.
+  traffic() {
+    const moving = new Map(), standing = new Map(), add = (m, k, v) => m.has(k) ? m.get(k).push(v) : m.set(k, [v]);
+    for (const line of this.net.lines.values()) for (const t of line.trains) if (t.delay <= 0) t.to != null ? add(moving, `${t.at}>${t.to}${line.kind}`, t) : add(standing, t.at, { t, root: line.root });
+    return { moving, standing, enter: (line, t) => { t.went = this.entries = (this.entries || 0) + 1; add(moving, `${t.at}>${t.to}${line.kind}`, t); }, stop: (line, t) => add(standing, t.at, { t, root: line.root }) };
+  }
+  limit(T, line, t) {            // how far along its stretch this train can get now
+    if (this.net.segment(t.at, t.to, line.kind).pairs > 1) return Infinity; let far = Infinity;
+    for (const o of T.moving.get(`${t.at}>${t.to}${line.kind}`) || []) if (o !== t && o.at === t.at && o.to === t.to && (o.dist > t.dist || o.dist === t.dist && (o.went || 0) < (t.went || 0))) far = Math.min(far, o.dist - CFG.train.behind); return far;
+  }
+  inTheWay(T, line, t, sid, from, before = Infinity) {      // a train standing in this station that came the same way, arrived earlier and can't be passed
+    if (from == null || !T.standing.has(sid) || this.net.segment(from, sid, line.kind)?.pairs > 1 || this.net.canPass(sid, line)) return false; const s = this.net.stations.get(sid), mine = s.deck[line.root] || [0];
+    return T.standing.get(sid).some(({ t: o, root }) => o !== t && o.at === sid && o.to == null && o.from === from && !o.turns && o.came < before && (root === line.root || (s.deck[root] || [0]).some(i => mine.includes(i))));
+  }
+  held(line, sid, s) { const R = this.net.lines.get(line.root), w = R.wait ||= {}; w[sid] = (w[sid] || 0) + s; }      // time lost behind slower trains, by the station where passing would help
   moveTrains(dt) {
+    const T = this.traffic();
     for (const line of this.net.lines.values()) {
       if (line.stops.length < 2) continue;
-      const speed = this.net.lineSpeed(line), F = this.net.fleet(line), R = this.net.lines.get(line.root);
+      const speed = this.net.lineSpeed(line), F = this.net.fleet(line), P = this.net.pool(line), tag = P.key ? '#' + P.key : F.of ? '#' : '', R = this.net.lines.get(line.root);
       for (const t of [...line.trains]) {
         if (t.tick === this.tick) continue; t.tick = this.tick;          // already moved with the service it came from
         if (t.delay > 0) { if ((t.delay -= dt) <= 0) { t.delay = 0; this.placeTrain(line, t, 0); t.dir = this.wayRound(line, t); this.net.version++; } continue; }
         if (t.to != null) {
-          t.dist += speed * dt;
+          const step = speed * dt, was = t.dist; t.dist = Math.max(was, Math.min(was + step, this.limit(T, line, t))); if (t.dist < was + step - 1e-9) this.held(line, t.to, dt * (1 - (t.dist - was) / step)); let stuck = false;
           for (let len; t.to != null && !this.net.calls(line, t.to) && t.dist >= (len = this.net.segment(t.at, t.to, line.kind).price.length);) {      // running through without stopping
-            t.at = t.to; t.dist -= len; t.to = line.stops[this.net.nextIndex(line, line.stops.indexOf(t.at), t.dir)]; t.room = this.capOf(t) - t.pax.length; this.count(line, t);
+            if (this.inTheWay(T, line, t, t.to, t.at)) { t.dist = len; stuck = true; this.held(line, t.to, dt); break; }
+            t.at = t.to; t.dist -= len; t.to = line.stops[this.net.nextIndex(line, line.stops.indexOf(t.at), t.dir)]; const rest = t.dist; t.dist = 0; T.enter(line, t); t.dist = Math.max(0, Math.min(rest, this.limit(T, line, t))); t.room = this.capOf(t) - t.pax.length; this.count(line, t);
           }
-          if (t.dist >= this.net.segment(t.at, t.to, line.kind).price.length) { t.at = t.to; t.to = null; t.dist = 0; t.timer = CFG.train.dwell; const now = this.unload(line, t); t.room = this.capOf(t) - t.pax.length; t.timer += this.boarding(this.net.stations.get(t.at), this.load(now, t), now.root); }
+          if (!stuck && t.dist >= this.net.segment(t.at, t.to, line.kind).price.length) { t.from = t.at; t.came = this.time; t.at = t.to; t.to = null; t.dist = 0; t.timer = CFG.train.dwell; const now = this.unload(line, t); t.room = this.capOf(t) - t.pax.length; t.timer += this.boarding(this.net.stations.get(t.at), this.load(now, t), now.root, t); t.turns = now.stops[0] === t.at || !now.loop && now.stops.at(-1) === t.at; T.stop(now, t); }
           continue;
         }
         if ((t.timer -= dt) > 0) continue;
         // Even out spacing: fully at the ends of the line, however many arrive together, and a little at every stop on the way.
-        const i = line.stops.indexOf(t.at), end = line.loop ? i === 0 : i === 0 || i === line.stops.length - 1, skip = o => o.own && Object.keys(o.skips).length > 0, solo = !end && skip(line), own = end && !F.kin.some(o => !o.own && (o.stops[0] === t.at || !o.loop && o.stops[o.stops.length - 1] === t.at) && !o.loop === !line.loop), k = t.at + ':' + t.dir + (solo ? ':' + line.id : own ? ':turn' : '');      // on the way, a rapid keeps its distance only from its own kind, so it can overtake locals; where only extra services turn back, they keep it from each other, not from trains passing by
-        const out = R.lastOut ||= {}, ends = o => o.stops[0] === t.at || !o.loop && o.stops[o.stops.length - 1] === t.at, goes = o => { const n = o.stops.indexOf(t.at); return n >= 0 && this.net.nextIndex(o, n, t.dir) >= 0; }, ring = line.loop || F.kin.some(o => o.loop) ? this.net.ringTrains(line).filter(o => o.delay <= 0) : [], way = o => o.loop && ring.length ? 2 * ring.filter(x => x.dir === t.dir).length / ring.length : 1,
-          here = F.kin.reduce((m, o) => m + ((solo ? o === line : own ? !o.loop === !line.loop && ends(o) && goes(o) : (!skip(o) || ends(o)) && goes(o)) ? F.rate.get(o.id) * way(o) : 0), 0), round = Math.min(F.cycle * 1.8, Math.max(F.cycle, (R.leg || 0) * 2)), gap = here ? round / F.cycle / here : 0;      // from real running times, which include boarding
-        if (F.running > 1 && this.time - (out[k] ?? -1e9) < gap * (end ? CFG.train.keepEnd : CFG.train.keep)) { t.idle = (t.idle || 0) + dt; continue; }
+        const i = line.stops.indexOf(t.at), end = line.loop ? i === 0 : i === 0 || i === line.stops.length - 1, skip = o => o.own && Object.keys(o.skips).length > 0, solo = !end && skip(line), own = end && !P.kin.some(o => !o.own && (o.stops[0] === t.at || !o.loop && o.stops[o.stops.length - 1] === t.at) && !o.loop === !line.loop), k = t.at + ':' + t.dir + (solo ? ':' + line.id : own ? ':turn' : '') + tag;      // on the way, a rapid keeps its distance only from its own kind, so it can overtake locals; where only extra services turn back, they keep it from each other, not from trains passing by
+        const out = R.lastOut ||= {}, ends = o => o.stops[0] === t.at || !o.loop && o.stops[o.stops.length - 1] === t.at, goes = o => { const n = o.stops.indexOf(t.at); return n >= 0 && this.net.nextIndex(o, n, t.dir) >= 0; }, ring = line.loop || P.kin.some(o => o.loop) ? this.net.ringTrains(line).filter(o => o.delay <= 0) : [], way = o => o.loop && ring.length ? 2 * ring.filter(x => x.dir === t.dir).length / ring.length : 1,
+          legs = tag ? R.legs ||= {} : R, leg = tag || 'leg', here = P.kin.reduce((m, o) => m + ((solo ? o === line : own ? !o.loop === !line.loop && ends(o) && goes(o) : (!skip(o) || ends(o)) && goes(o)) ? F.rate.get(o.id) * way(o) : 0), 0), round = Math.min(P.cycle * 1.8, Math.max(P.cycle, (legs[leg] || 0) * 2)), gap = here ? round / P.cycle / here : 0;      // from real running times, which include boarding
+        if (P.running > 1 && this.time - (out[k] ?? -1e9) < gap * (end ? CFG.train.keepEnd : CFG.train.keep)) { t.idle = (t.idle || 0) + dt; continue; }
         const j = this.net.nextIndex(line, i, t.dir);
         if (j < 0) { t.dir = -t.dir; continue; }
+        if (!end && t.from != null && this.inTheWay(T, line, t, t.at, t.from, t.came)) { this.held(line, t.at, dt); continue; }
         this.load(line, t);
-        out[k] = this.time; if (end) { if (t.left != null) { const leg = this.time - t.left - (t.idle || 0); R.leg = R.leg ? R.leg + (leg - R.leg) * 0.15 : leg; } t.left = this.time; t.idle = 0; }
-        t.to = line.stops[j]; t.dist = 0;
+        out[k] = this.time; if (end) { if (t.left != null) { const took = this.time - t.left - (t.idle || 0); legs[leg] = legs[leg] ? legs[leg] + (took - legs[leg]) * 0.15 : took; } t.left = this.time; t.idle = 0; }
+        t.to = line.stops[j]; t.dist = 0; T.enter(line, t);
         this.count(line, t);
         line.load += (t.pax.length / this.capOf(t) - line.load) * 0.12;
       }
@@ -249,7 +311,7 @@ export class Sim {
   // ---- crowding and losing ----
   crowding(dt) {
     const check = (o, over, kind, pace = 1) => {
-      o.crowd = over ? o.crowd + dt * pace : Math.max(0, o.crowd - dt * CFG.crowd.recover);
+      o.crowd = over ? o.crowd + dt * pace * this.rate('rush') : Math.max(0, o.crowd - dt * CFG.crowd.recover);
       if (over && !o.warned) { o.warned = true; this.emit('crowd', { kind, o }); const w = this.troubles().find(x => x.o === o); this.warnings.push([+(this.time / CFG.day).toFixed(2), o.name, w?.kind, w ? w.n + '/' + w.cap : '', w?.why]); }
       if (!o.crowd) o.warned = false;
       if (o.crowd >= CFG.crowd.limit && !this.over) { this.over = { kind, o, time: this.time, why: this.troubles().filter(x => x.o === o) }; this.emit('over', this.over); }
@@ -266,7 +328,7 @@ export class Sim {
   }
   remedy(line) {                 // the next thing that lets a line carry more
     const F = this.net.fleet(line), max = this.net.maxTrains(line);
-    return F.used + 1 <= max ? `Add trains (${F.used} of ${max})` : F.trains.some(t => t.cars < TRAINS[t.type].maxCars) ? 'Lengthen its trains' : this.net.raisePlan(line) ? 'Raise its train limit' : 'It is at its limit: build another route';
+    return F.used + 1 <= max ? `Add trains (${F.used} of ${max})` : this.growable(line).length ? 'Lengthen its trains' : F.trains.length && this.net.longerPlan(line) ? 'Lengthen its platforms, then its trains' : this.net.raisePlan(line) ? 'Raise its train limit' : 'It is at its limit: build another route';
   }
   jam(s) { const [q] = this.queues(s).sort((a, b) => b[2] - a[2]); return q && { next: q[3], line: q[1], n: q[2] }; }      // which line and direction most people here are waiting for
   queues(s) {                    // people waiting, by [next stop, line]
@@ -301,13 +363,21 @@ export class Sim {
   }
   setKind(id, kind) {            // trains that don't fit the new track go to the depot
     const l = this.net.lines.get(id), R = l && this.net.lines.get(l.root); if (!R || !TRACKS[kind] || R.kind === kind) return no('Choose a line'); if (!this.pay(this.net.kindPlan(R, kind).cost)) return no('Not enough money');
-    for (const t of [...this.net.fleet(R).trains]) if (!TRACKS[kind].trains.includes(t.type)) this.toDepot(R, t); this.net.applyKind(R, kind); this.fixTrains(R); this.refresh(); return yes();
+    for (const t of [...this.net.fleet(R).trains]) if (!TRACKS[kind].trains.includes(t.type)) this.toDepot(R, t); for (const o of this.net.family(R)) if (o.train && !TRACKS[kind].trains.includes(o.train)) delete o.train; this.net.applyKind(R, kind); this.fixTrains(R); this.refresh(); return yes();
+  }
+  lengthenStation(id) {           // platforms for one more car
+    const s = this.net.stations.get(id), c = s ? this.net.longerCost(id, this.net.carsAt(id) + 1) : Infinity; if (c === Infinity) return no('Already fully upgraded'); if (!this.pay(c)) return no('Not enough money');
+    s.cars = this.net.carsAt(id) + 1; s.paid += c; this.net.version++; this.refresh(); return yes();
+  }
+  lengthenPlatforms(id) {         // all stations that keep a line's trains short, see Network.longerPlan
+    const l = this.net.lines.get(id), p = l && this.net.longerPlan(l); if (!p) return no('Already fully upgraded'); if (!this.pay(p.cost)) return no('Not enough money');
+    for (const i of p.short) { const s = this.net.stations.get(i); s.paid += this.net.longerCost(i, p.cars); s.cars = p.cars; } this.net.version++; this.refresh(); return yes();
   }
   toDepot(line, t) { const o = this.net.family(line).find(o => o.trains.includes(t)); o.trains.splice(o.trains.indexOf(t), 1); for (const p of t.pax) this.lost(p); t.pax = []; t.stored = this.time; this.depot.push(t); this.net.version++; }
   pace(r) { const P = CFG.crowd.pace, u = Math.max(0, Math.min(2, (r - 1) * 2)); return u < 1 ? P[0] + (P[1] - P[0]) * u : P[1] + (P[2] - P[1]) * (u - 1); }      // r: waiting / room
   // Everything close to its limit, worst first, with a plain reason. Used by the alerts, panels and end screen.
   troubles() {
-    const out = [], put = (kind, o, n, cap, why) => { if (n > cap * 0.6) out.push({ kind, o, n, cap, over: n > cap, crowd: o.crowd, left: Math.max(0, CFG.crowd.limit - o.crowd) / (kind === 'station' ? this.pace(n / cap) : 1), why }); };
+    const out = [], put = (kind, o, n, cap, why) => { if (n > cap * 0.6) out.push({ kind, o, n, cap, over: n > cap, crowd: o.crowd, left: Math.max(0, CFG.crowd.limit - o.crowd) / this.rate('rush') / (kind === 'station' ? this.pace(n / cap) : 1), why }); };
     for (const s of this.net.stations.values()) if (s.queue.length) put('station', s, s.queue.length, this.net.capacity(s.id), s.queue.length > this.net.capacity(s.id) * 0.6 ? this.crowdWhy(s) : '');
     for (const t of this.tiles) {
       if (t.stranded.length) put('homes', t, t.stranded.length, this.strandCap(t), this.gap(t));
@@ -335,10 +405,10 @@ export class Sim {
     if (day > this.day) {
       this.day = day;
       this.demand.daily(day); this.projects.daily(day);
-      let feeders = false; for (const s of this.net.stations.values()) { s.peak = s.queue.length / this.net.capacity(s.id); s.fedLast = s.fed; s.fed = 0; feeders ||= s.buses > 0; } if (feeders) this.retry();
+      let feeders = false; for (const s of this.net.stations.values()) { s.peak = s.queue.length / this.net.capacity(s.id); s.fedLast = s.fed; s.fed = 0; if (s.shop) s.shop = { n: 0, rent: 0, last: { n: s.shop.n, rent: s.shop.rent } }; feeders ||= s.buses > 0; } if (feeders) this.retry();
       for (const [k, f] of this.flow) if (f.n || f.n0) { f.n0 = f.n; f.full0 = f.full; f.trips0 = f.trips; f.room0 = f.room; f.n = f.full = f.trips = f.room = 0; } else this.flow.delete(k);
       let rides = 0; closeBook(this);
-      for (const l of this.net.lines.values()) { rides += l.rode; l.rodeLog = [...l.rodeLog, l.rode].slice(-7); l.rode = 0; }
+      for (const l of this.net.lines.values()) { rides += l.rode; l.rodeLog = [...l.rodeLog, l.rode].slice(-7); l.rode = 0; if (l.id === l.root) { l.waited = l.wait || {}; l.wait = {}; } }
       for (const s of this.net.stations.values()) { s.onLog = [...s.onLog, s.on].slice(-7); s.offLog = [...s.offLog, s.off].slice(-7); s.on = s.off = 0; }
       this.days.push({ residents: this.residents.length, rides, money: +this.money.toFixed(1), delivered: this.delivered, waiting: [...this.net.stations.values()].reduce((m, s) => m + s.queue.length, 0), stuck: this.tiles.reduce((m, t) => m + t.stranded.length + t.inbound.length, 0) });
       if (day % CFG.weekDays === 0) {
@@ -346,6 +416,7 @@ export class Sim {
         this.history.push({ ...this.week, grant, residents: this.residents.length, money: this.money });
         this.emit('week', { ...this.week, grant, fees }); this.week = { fares: 0, delivered: 0, land: 0, led: 0 };
       }
+      this.deals(day);
     }
     if (this.tick % Math.round(CFG.choice.every * CFG.day / dt) === 0) this.lookAround();
     this.projects.step(); this.moveResidents(dt); this.moveTrains(dt); this.crowding(dt);
@@ -357,12 +428,12 @@ export class Sim {
     const o = this.over, r = v => +v.toFixed(2);
     return { depot: this.depot.map(t => `${t.type} x${t.cars}`), format: 1, seed: this.seed, tick: this.tick, day: r(this.time / CFG.day), week: this.weekIndex + 1, delivered: this.delivered, residents: this.residents.length, money: r(this.money), spent: r(this.spent), bused: this.bused, led: r(this.led),
       over: o && { place: o.o.name, zh: o.o.zh, x: r(o.o.x), y: r(o.o.y), why: o.why.map(w => ({ kind: w.kind, n: w.n, cap: w.cap, over: w.over, why: w.why })) },
-      stations: [...this.net.stations.values()].map(s => ({ id: s.id, name: s.name, x: r(s.x), y: r(s.y), decks: s.decks, floors: s.deck, buses: s.buses, waiting: s.queue.length, capacity: this.net.capacity(s.id), crowd: r(s.crowd), lines: this.net.linesAt(s.id).map(l => l.id) })),
+      stations: [...this.net.stations.values()].map(s => ({ id: s.id, name: s.name, x: r(s.x), y: r(s.y), decks: s.decks, floors: s.deck, buses: s.buses, mall: s.mall || 0, waiting: s.queue.length, capacity: this.net.capacity(s.id), crowd: r(s.crowd), lines: this.net.linesAt(s.id).map(l => l.id) })),
       lines: [...this.net.lines.values()].map(l => ({ id: l.id, root: l.root, name: l.name, service: l.own ? l.label : null, stops: l.stops, passes: l.stops.filter(i => !this.net.calls(l, i)), loop: l.loop, trains: l.trains.map(t => t.type + ' ' + t.cars), load: r(l.load), busiest: r(this.busiest(l).v), kind: l.kind, maxTrains: this.net.maxTrains(l), headway: Number.isFinite(this.net.headway(l)) ? r(this.net.headway(l)) : null })),
       tracks: [...this.net.segments].map(([k, g]) => ({ key: k, level: g.level || 0, pairs: g.pairs || 1, km: r(g.price.length), lines: [...this.net.roots(g.lines)], use: r(this.net.trackUse(g) / this.net.trackLimit(g)) })),
       districts: this.demand.centres.filter(c => c.open && c.since > 0).map(c => [c.name, c.since]),
       projects: this.projects.shown.map(p => ({ district: p.district, type: p.type, place: p.place, told: p.tell, open: p.open, size: p.size, stage: p.stage, bonus: p.paid })),
-      city: this.map.id, map: this.map.edition || 1, pace: this.start, warnings: this.warnings, days: this.days, weeks: this.history, actions: this.actions, config: CFG, trains: TRAINS };
+      city: this.map.id, map: this.map.edition || 1, pace: this.start, twists: this.twists, deals: this.boons.map(b => b.id), warnings: this.warnings, days: this.days, weeks: this.history, actions: this.actions, config: CFG, trains: TRAINS };
   }
 
   // ---- player actions ----
@@ -375,7 +446,7 @@ export class Sim {
     if (on) {
       for (const [key] of on.all) this.net.split(key, station, on.along);
       for (const id of on.lines) {
-        const line = this.net.lines.get(id), R = this.net.lines.get(line.root); Object.assign(R, { lastOut: {}, leg: 0 }); if (pass) { (R.skips ||= {})[station.id] = true; if (line.own) line.skips[station.id] = true; }
+        const line = this.net.lines.get(id), R = this.net.lines.get(line.root); Object.assign(R, { lastOut: {}, leg: 0, legs: {} }); if (pass) { (R.skips ||= {})[station.id] = true; if (line.own) line.skips[station.id] = true; }
         for (const t of line.trains) if ((t.at === on.seg.a && t.to === on.seg.b) || (t.at === on.seg.b && t.to === on.seg.a)) {
           const first = this.net.segment(t.at, station.id, line.kind).price.length;
           if (t.dist < first) t.to = station.id; else { t.at = station.id; t.dist -= first; }
@@ -386,19 +457,19 @@ export class Sim {
   }
   removeStation(id) {
     if (this.net.through(id).length) return no('Remove its lines first');
-    const s = this.net.stations.get(id); this.money += s.paid * CFG.refund; for (const k of this.net.unused) { const g = this.net.segments.get(k); if (g.a === id || g.b === id) { this.money += this.net.trackRefund(k); this.net.segments.delete(k); } }
+    const s = this.net.stations.get(id); if (s.mall) this.closeMall(id); this.money += s.paid * CFG.refund; for (const k of this.net.unused) { const g = this.net.segments.get(k); if (g.a === id || g.b === id) { this.money += this.net.trackRefund(k); this.net.segments.delete(k); } }
     for (const p of s.queue) this.lost(p);
     this.net.removeStation(id); this.refresh(); return yes();
   }
   buildLine(ids, lineId = null, opt = {}) {      // opt: { branch, flip }, see Network.quote
     const q = this.net.quote(ids, lineId, opt); if (q.problem) return no(q.problem);
     if (!this.pay(q.total)) return no('Not enough money');
-    const line = this.net.applyQuote(q); this.fixTrains(line); this.refresh(); return yes({ line, quote: q });
+    const line = this.net.applyQuote(q); this.fixTrains(line); if (lineId == null) this.opened(); this.refresh(); return yes({ line, quote: q });
   }
   setStop(id, sid, on) {         // whether a line's main service stops at a station it runs through
     const l = this.net.lines.get(id), R = l && this.net.lines.get(l.root); if (!R || !this.net.base(R).some(o => o.stops.includes(sid))) return no('This line does not go there');
     if (!on && this.net.isEnd(R, sid)) return no('Trains always stop at the end of a line');
-    if (on) delete R.skips?.[sid]; else (R.skips ||= {})[sid] = true; Object.assign(R, { lastOut: {}, leg: 0 }); this.net.version++; this.refresh(); return yes();
+    if (on) delete R.skips?.[sid]; else (R.skips ||= {})[sid] = true; Object.assign(R, { lastOut: {}, leg: 0, legs: {} }); this.net.version++; this.refresh(); return yes();
   }
   rerouteLine(lineId, key, sid) {
     const q = this.net.quoteReroute(lineId, key, sid); if (q.problem) return no(q.problem);
@@ -406,8 +477,8 @@ export class Sim {
     const line = this.net.applyReroute(q); this.fixTrains(line); this.refresh(); return yes({ line, quote: q });
   }
   upgradeStation(id, what, deck = 0) {
-    const s = this.net.stations.get(id), C = CFG.station, cost = what === 'floor' ? C.floor.cost[s.floors] : s.decks[deck] < C.platforms.max ? C.platforms.cost[s.platforms] : undefined;
-    if (cost === undefined) return no('Already fully upgraded'); if (!this.pay(cost)) return no('Not enough money');
+    const s = this.net.stations.get(id), C = CFG.station, list = what === 'floor' ? C.floor.cost[s.floors] : s.decks[deck] < C.platforms.max ? C.platforms.cost[s.platforms] : undefined, cost = list * this.rate('station');
+    if (list === undefined) return no('Already fully upgraded'); if (!this.pay(cost)) return no('Not enough money');
     s.paid += cost; if (what !== 'floor') { s.decks[deck]++; return yes(); }
     s.decks.push(1); const to = s.decks.length - 1;       // the newest line on the busiest shared floor moves down
     const over = i => this.net.onDeck(s, i) - s.decks[i], busy = s.decks.map((_, i) => i).filter(i => i !== to && this.net.onDeck(s, i) > 1).sort((a, b) => over(b) - over(a))[0];
@@ -428,10 +499,10 @@ export class Sim {
   }
   autoDecks(id) { const s = this.net.stations.get(id); if (!s) return no('No such station'); s.manual = false; s.deck = {}; return this.replan(); }
   replan() { this.net.version++; this.refresh(); return yes(); }      // floors decide how long changing trains takes
-  feederFees() { return [...this.net.stations.values()].reduce((m, s) => m + s.buses * CFG.feeder.weekly, 0); }
+  feederFees() { return [...this.net.stations.values()].reduce((m, s) => m + s.buses * CFG.feeder.weekly, 0) * this.rate('busfee'); }
   feeder(id, add) {                // add: 1 buys a bus, -1 gives one up (no refund, but the weekly fee stops)
     const s = this.net.stations.get(id), F = CFG.feeder; if (add > 0 && s.buses >= F.max) return no(`No more than ${F.max} buses per station`); if (add < 0 && !s.buses) return no('No feeder buses here');
-    if (add > 0 && !this.pay(F.cost)) return no('Not enough money'); s.buses += add; this.net.version++; this.refresh(); return yes();
+    if (add > 0 && !this.pay(F.cost * this.rate('bus'))) return no('Not enough money'); s.buses += add; this.net.version++; this.refresh(); return yes();
   }
   shortenLine(id, end) {
     const l = this.net.lines.get(id); if (this.net.base(l).length > 1) return no('Choose which end to cut');
@@ -460,6 +531,10 @@ export class Sim {
     if (o.own) o.weight = weight; else o.main = weight; this.net.lines.get(o.root).sent = {}; this.net.version++; this.refresh(); return yes();
   }
   removeService(id) { const o = this.extra(id); if (!o) return no('No such service'); this.net.dropExtra(o); this.replanned(o); return yes(); }
+  setTrain(id, type) {             // the kind of train a service runs with, or null for any
+    const o = this.net.lines.get(id), R = o && this.net.lines.get(o.root); if (!o || !(o.own || o === R)) return no('No such service'); if (type && !TRACKS[R.kind].trains.includes(type)) return no('Those trains need other track');
+    if (type) o.train = type; else delete o.train; R.lastOut = {}; this.net.version++; this.refresh(); return yes();
+  }
   // Stations to start a new service with. Rapids: the ends, and the busiest and best connected stations between them.
   // Short runs: the fuller end of the line. Follows the branch with the most trains.
   suggest(id, type) {
@@ -489,15 +564,16 @@ export class Sim {
     for (const t of this.net.fleet(l).trains) { for (const p of t.pax) this.lost(p); t.pax = []; t.stored = this.time; this.depot.push(t); }
     this.net.removeLine(id); this.refresh(); return yes();
   }
-  misfit(l, type) { const need = trackFor(type); return l.kind === need ? null : `${TRAINS[type].name} trains need ${TRACKS[need].name} track. ${l.name} runs on ${TRACKS[l.kind].name} track`; }
+  misfit(l, type) { const need = trackFor(type); return TRACKS[l.kind].trains.includes(type) ? null : `${TRAINS[type].name} trains need ${TRACKS[need].name} track. ${l.name} runs on ${TRACKS[l.kind].name} track`; }
   buyTrain(id, type = null) {      // default: the basic train for this line's track
     let l = this.net.lines.get(id); if (!l) return no('Choose a line'); type ||= TRACKS[l.kind].trains[0]; const F = this.net.fleet(l), bad = this.misfit(l, type); if (bad) return no(bad);
     if (!this.net.fits(l, type)) return no(this.noRoom(F, type, this.net.maxTrains(l)));
-    if (!this.pay(TRAINS[type].cost)) return no('Not enough money');
+    if (!this.pay(this.trainCost(type))) return no('Not enough money');
     return this.addTrain(F, { id: this.net.nextTrain++, type, cars: CFG.train.startCars, pax: [], delay: 0 });
   }
   noRoom(F, type, max) { return F.used + 1 <= max ? `Not enough room for a ${TRAINS[type].name} train: it takes ${slotsOf(type)} slots` : 'This line is full of trains: lengthen them or build another line'; }
   addTrain(F, t) {
+    const plan = this.net.planFleet(F.kin[0], [t]); if (plan.of) { const has = g => g.kin.reduce((m, o) => m + o.trains.length, 0), g = plan.groups.filter(g => g.pool === plan.home(t.type)).reduce((a, b) => b.n - has(b) > a.n - has(a) ? b : a); F = { ...plan, trains: F.trains, groups: [{ kin: g.kin, part: 1 }] }; }
     const n = F.trains.length, need = this.net.allot(F.groups, n + 1).map((v, i) => v - F.groups[i].kin.reduce((m, o) => m + o.trains.length, 0)), g = F.groups[need.indexOf(Math.max(...need))], l = g.kin.reduce((a, b) => b.trains.length / F.share.get(b.id) < a.trains.length / F.share.get(a.id) ? b : a);      // the service furthest below its share
     t.dir = l.loop ? this.wayRound(l, t) : n % 2 ? -1 : 1; this.placeTrain(l, t, n % 2 && !l.loop ? l.stops.length - 1 : 0); l.trains.push(t); this.net.version++; this.refresh(); return yes({ train: t });
   }
@@ -517,14 +593,14 @@ export class Sim {
     this.depot.splice(this.depot.indexOf(t), 1); this.money += this.net.trainRefund(t); return yes();
   }
   addCar(id) {                   // lengthens the shortest train on the line
-    const l = this.net.lines.get(id), t = l && this.net.fleet(l).trains.filter(t => t.cars < TRAINS[t.type].maxCars).sort((a, b) => a.cars - b.cars)[0];
-    if (!t) return no(l?.trains.length ? 'All trains are full length' : 'This line has no trains');
-    if (!this.pay(TRAINS[t.type].car)) return no('Not enough money');
+    const l = this.net.lines.get(id), t = l && this.growable(l)[0];
+    if (!t && l && this.net.longerPlan(l)) return no('Platforms are too short for longer trains'); if (!t) return no(l?.trains.length ? 'All trains are full length' : 'This line has no trains');
+    if (!this.pay(this.carCost(t.type))) return no('Not enough money');
     t.cars++; return yes();
   }
   takeTrain(line, type) {
     const l = this.net.family(line).filter(o => o.trains.some(t => !type || t.type === type)).sort((a, b) => b.trains.length - a.trains.length)[0], i = l.trains.findLastIndex(t => !type || t.type === type), [t] = l.trains.splice(i, 1);
-    for (const p of t.pax) this.lost(p); t.pax = []; Object.assign(this.net.lines.get(l.root), { lastOut: {}, leg: 0 }); return t;
+    for (const p of t.pax) this.lost(p); t.pax = []; Object.assign(this.net.lines.get(l.root), { lastOut: {}, leg: 0, legs: {} }); return t;
   }
   sellTrain(id, type) {
     const l = this.net.lines.get(id); if (!l || !this.net.fleet(l).trains.some(t => !type || t.type === type)) return no('This line has no such trains');

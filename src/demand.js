@@ -1,5 +1,6 @@
 // Neighbourhoods, residents with a fixed home and workplace, and the gravity model that links them.
 import { CFG, paced } from './config.js';
+import { TWISTS } from './deals.js';
 
 // Kinds of destination a resident can be tied to.
 export const KINDS = ['jobs', 'campus'];
@@ -32,6 +33,10 @@ export class Demand {
     this.centres = [...sim.map.centres, ...sim.plan.towns].map(c => this.district(c, sim.plan.opens[c.name] ?? null));
   }
   district(c, opens) {
+    for (const k of this.sim.twists || []) if (TWISTS[k].belt) {      // jobs gather in the middle and homes at the edge
+      const B = TWISTS[k].belt, core = this.sim.map.centres.filter(c => c.week === 0), mid = v => core.reduce((m, o) => m + o[v], 0) / core.length, inner = !core.length || Math.hypot(c.x - mid('x'), c.y - mid('y')) < B.near, h = inner ? B.less : B.more, j = inner ? B.more : B.less;
+      c = { ...c, homes: c.homes * h, growH: c.growH * h, jobs: c.jobs * j, growJ: c.growJ * j };
+    }
     const near = this.around(c, c.r);
     for (const o of near) if (o.w > (o.t.centreW || 0)) { o.t.centreW = o.w; o.t.centre = c.name; }
     return { ...c, opens, near, open: false, pull: { homes: 0, jobs: 0 } };
@@ -39,7 +44,7 @@ export class Demand {
   // Days between new towns. A city that sits on a surplus expands faster; saving up to a week's income changes nothing.
   get townPace() {
     const most = paced(this.sim.start, 'growth').towns, N = CFG.newTown, w = this.sim.history.at(-1); if (!most || !w) return most;
-    const weeks = this.sim.money / Math.max(1, w.fares + w.land + w.grant), k = Math.max(0, Math.min(1, (weeks - N.surplus[0]) / (N.surplus[1] - N.surplus[0]))); return most - (most - N.fastest) * k;
+    const weeks = this.sim.money / Math.max(1, w.fares + w.land + w.grant + (w.rent || 0)), k = Math.max(0, Math.min(1, (weeks - N.surplus[0]) / (N.surplus[1] - N.surplus[0]))); return most - (most - N.fastest) * k;
   }
   // Once the ordinary districts have run out, the city plans a new town every so often, on empty land at its edge.
   planTown(day) {
@@ -109,7 +114,7 @@ export class Demand {
   // Baseline growth, once a day: a new district fills up over about a week, then keeps growing.
   daily(day) {
     this.planTown(day); this.updatePull(); let led = 0;
-    const G = paced(this.sim.start, 'growth'), wk = day / CFG.weekDays, base = G.ramp * (1 + G.accel * wk + G.boost * Math.exp(-wk / G.fade)) / CFG.weekDays, surge = G.ramp * G.surge * Math.max(0, wk - G.again) / CFG.weekDays;
+    const G = paced(this.sim.start, 'growth'), wk = day / CFG.weekDays, quick = this.sim.rate('grow'), base = quick * G.ramp * (1 + G.accel * wk + G.boost * Math.exp(-wk / G.fade)) / CFG.weekDays, surge = quick * G.ramp * G.surge * Math.max(0, wk - G.again) / CFG.weekDays;
     const towns = this.centres.filter(c => c.late && c.open), share = Math.min(CFG.newTown.most, towns.length * CFG.newTown.takes), moved = { h: 0, j: 0 }; for (const c of this.centres) if (c.open && !c.late) { moved.h += c.growH * surge * share / towns.length || 0; moved.j += c.growJ * surge * share / towns.length || 0; }
     for (const c of this.centres) {
       if (!c.open) { if (day < this.openDay(c)) continue; c.open = true; c.since = day; this.sim.emit('district', c); }

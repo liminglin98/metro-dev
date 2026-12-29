@@ -44,7 +44,8 @@ export function whyCrowded(sim, line) {
   if (hot.v > 0.6) {
     if (F.used + 1 <= max) F.used < max * 0.75 && say(1 - F.used / max + 0.2, 'Few trains for this many people', `It runs ${F.used} of the ${max} train slots its track allows`);
     else say(0.5, 'No room for more trains', `The track from ${name(tight.g.a)} to ${name(tight.g.b)} is full` + (shared.length ? `, shared with ${shared.join(' and ')}` : ''));
-    if (cars < most) say(0.6 * (1 - cars / most) + 0.1, 'Short trains', `They have ${cars} of ${most} possible carriages`);
+    const long = net.longerPlan(line); if (cars < most && !sim.growable(line).length && long) say(0.6 * (1 - cars / most) + 0.15, 'Short platforms', `${long.short.length} stations only take trains of ${long.cars - 1} cars`);
+    else if (cars < most) say(0.6 * (1 - cars / most) + 0.1, 'Short trains', `They have ${cars} of ${most} possible carriages`);
   }
   const slow = [...net.tree(line).nodes].filter(i => net.calls(line, i)).map(i => [i, net.boardSpeed(net.stations.get(i), line.root)]).sort((x, y) => x[1] - y[1])[0];
   if (slow && slow[1] < 0.95) say(0.45 * (1 - slow[1]) + 0.1, 'Slow boarding', `At ${name(slow[0])}, boarding runs at ${pc(slow[1])}% speed because lines share a platform`);

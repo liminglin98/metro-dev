@@ -1,7 +1,7 @@
 // Sound effects (files and credits in sounds/). Browsers only allow sound after the first click or key, so nothing loads before.
 const VOLUME = { click: 0.25, station: 0.6, line: 0.4, train: 0.3, build: 0.5, remove: 0.3, error: 0.4, crowd: 0.35, week: 0.45, news: 0.6, over: 0.6, step: 0.35 };
 const LEVEL = { off: 0, low: 0.4, on: 1 }, GAP = { crowd: 3000, news: 800 };      // least time between two of the same, in ms
-const FOR = { buildStation: 'station', buildLine: 'line', rerouteLine: 'line', buyTrain: 'train', deployTrain: 'train', addCar: 'train', removeStation: 'remove', removeLine: 'remove', storeTrain: 'remove', sellStored: 'remove', shortenLine: 'remove' };
+const FOR = { buildStation: 'station', buildLine: 'line', rerouteLine: 'line', buyTrain: 'train', deployTrain: 'train', addCar: 'train', takeDeal: 'station', buildMall: 'station', closeMall: 'remove', lengthenStation: 'station', lengthenPlatforms: 'station', removeStation: 'remove', removeLine: 'remove', storeTrain: 'remove', sellStored: 'remove', shortenLine: 'remove' };
 export const soundFor = action => FOR[action] || 'build';
 
 export class Sound {

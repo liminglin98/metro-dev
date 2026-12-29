@@ -251,7 +251,7 @@ export class Renderer {
     for (const s of q.segs) {
       this.stroke(s.path, '#ffffff', w + 6); g.setLineDash([10 * px, 10 * px]); this.stroke(s.path, q.problem ? PAL.bad : ui.draftColor, w); g.setLineDash([]);
       for (const r of this.sim.terrain.runs(s.path)) if (r.type) {
-        const c = r.type === 1 ? '#0f6c9c' : '#4f7336', [x, y] = pointAt(s.path, (r.from + r.to) / 2), C = CFG.cost, cost = (r.type === 1 ? (r.to - r.from) * C.river + C.riverFixed : (r.to - r.from) * C.hill + C.hillFixed) * TRACKS[s.kind].rate, text = tx(`${r.type === 1 ? 'Bridge' : 'Tunnel'} ${Math.round(cost)}`);
+        const c = r.type === 1 ? '#0f6c9c' : '#4f7336', [x, y] = pointAt(s.path, (r.from + r.to) / 2), C = CFG.cost, cost = (r.type === 1 ? (r.to - r.from) * C.river + C.riverFixed : (r.to - r.from) * C.hill + C.hillFixed) * this.sim.net.cut('cross') * TRACKS[s.kind].rate, text = tx(`${r.type === 1 ? 'Bridge' : 'Tunnel'} ${Math.round(cost)}`);
         this.stroke(cutPath(s.path, r.from, r.to), c, w); if (s.shared) continue;
         g.font = `700 ${12.5 * px}px ${FONT}`; const tw = g.measureText(text).width / 2 + 8 * px; g.fillStyle = c; g.beginPath(); g.roundRect(x - tw, y - 31 * px, tw * 2, 21 * px, 10 * px); g.fill(); g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, x, y - 20 * px);
       }
@@ -283,6 +283,10 @@ export class Renderer {
     if (many) lines.forEach((l, i) => { g.fillStyle = l.color; g.beginPath(); g.arc(s.x + (i - (lines.length - 1) / 2) * 11 * k, s.y, 4.4 * k, 0, 7); g.fill(); });
     else if (lines.length) { g.fillStyle = PAL.ink; g.beginPath(); g.arc(s.x, s.y, 2.6 * k, 0, 7); g.fill(); }
     for (let f = 0; f < s.floors; f++) { g.fillStyle = PAL.ink; g.fillRect(s.x - 7 * k, s.y + r + (5 + (s.platforms ? 3 : 0) + f * 4) * k, 14 * k, 2.4 * k); }
+    if (s.mall) {                // a shopping bag, with a dot for each step
+      const x = s.x - half - r - 15 * k, y = s.y; g.fillStyle = '#c2417c'; g.beginPath(); g.roundRect(x - 6 * k, y - 4 * k, 12 * k, 11 * k, 2 * k); g.fill(); g.strokeStyle = '#c2417c'; g.lineWidth = 1.8 * k; g.beginPath(); g.arc(x, y - 4 * k, 3.2 * k, Math.PI, 0); g.stroke();
+      g.fillStyle = '#fff'; for (let i = 0; i < s.mall; i++) { g.beginPath(); g.arc(x + (i - (s.mall - 1) / 2) * 3.4 * k, y + 1.6 * k, 1.2 * k, 0, 7); g.fill(); }
+    }
     this.ring(s.x, s.y, half + r + 10 * k, s);
     if (!n) return;
     // Waiting people, and a gauge once the platform is filling up
