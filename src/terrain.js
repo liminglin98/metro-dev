@@ -16,12 +16,12 @@ export class Terrain {
     return this.grid[Math.floor(y / this.cell) * this.cols + Math.floor(x / this.cell)];
   }
   // Splits a polyline into runs: [{type, from, to}] with distances along the line.
-  runs(points) {
+  runs(points, at = (x, y) => this.at(x, y)) {
     const out = []; let base = 0;
     const push = (type, a, b) => { const l = out[out.length - 1]; if (l && l.type === type) l.to = b; else out.push({ type, from: a, to: b }); };
     for (let k = 0; k + 1 < points.length; k++) {
       const [ax, ay] = points[k], [bx, by] = points[k + 1], len = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.ceil(len / 0.04));
-      for (let i = 0; i < n; i++) { const t = (i + 0.5) / n; push(this.at(ax + (bx - ax) * t, ay + (by - ay) * t), base + len * i / n, base + len * (i + 1) / n); }
+      for (let i = 0; i < n; i++) { const t = (i + 0.5) / n; push(at(ax + (bx - ax) * t, ay + (by - ay) * t), base + len * i / n, base + len * (i + 1) / n); }
       base += len;
     }
     for (const r of out) if (r.type && r.to - r.from < CFG.minCrossing) r.type = 0;   // ignore clipped corners
@@ -43,8 +43,19 @@ export class Terrain {
     p.oldCost = p.old * c.old; p.total = p.flatCost + p.riverCost + p.hillCost + p.oldCost;
     return p;
   }
+  // Small lakes: people walk round them. Rivers are long and thin or leave the map, so they don't count, and neither do big lakes.
+  get ponds() {
+    if (this.pondCells) return this.pondCells; const W = this.cols, H = this.rows, seen = new Uint8Array(W * H), out = this.pondCells = new Uint8Array(W * H), L = CFG.lake;
+    for (let s = 0; s < W * H; s++) {
+      if (this.grid[s] !== 1 || seen[s]) continue; const q = [s]; seen[s] = 1; let x0 = W, x1 = 0, y0 = H, y1 = 0;
+      for (let k = 0; k < q.length; k++) { const c = q[k], x = c % W, y = Math.floor(c / W); x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); for (const n of [x ? c - 1 : -1, x < W - 1 ? c + 1 : -1, c - W, c + W]) if (n >= 0 && n < W * H && this.grid[n] === 1 && !seen[n]) { seen[n] = 1; q.push(n); } }
+      const span = Math.hypot(x1 - x0 + 1, y1 - y0 + 1); if (x0 > 0 && y0 > 0 && x1 < W - 1 && y1 < H - 1 && span * this.cell <= L.span && q.length / span ** 2 >= L.fill) for (const c of q) out[c] = 1;
+    }
+    return out;
+  }
   blocked(ax, ay, bx, by) {      // on foot, rivers and ridges cannot be crossed
-    return this.runs([[ax, ay], [bx, by]]).some(r => r.type !== 0 && r.to - r.from > 0.2);
+    const at = (x, y) => this.inside(x, y) && this.ponds[Math.floor(y / this.cell) * this.cols + Math.floor(x / this.cell)] ? 0 : this.at(x, y);
+    return this.runs([[ax, ay], [bx, by]], at).some(r => r.type !== 0 && r.to - r.from > 0.2);
   }
 }
 

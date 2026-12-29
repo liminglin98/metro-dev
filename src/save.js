@@ -48,11 +48,22 @@ export function unpackSim(data, map) {
   for (const g of sim.net.segments.values()) if (g.level > 2) { g.level = 2; g.pairs = 2; }      // a second pair used to be the third step
   if ([...sim.net.lines.values()].some(l => !l.kind)) toTracks(sim);
   if (toExtras(sim.net)) sim.refresh();
-  sim.wire(); sim.net.buildRoutes();
+  sim.wire(); sim.net.buildRoutes(); if (newGround(sim)) { sim.seen = null; sim.refresh(); }
   for (const t of sim.tiles) for (const k of ['stranded', 'inbound']) {      // saves from before people walked between places that share a station
     const go = t[k].filter(p => sim.localWalk(p.at, p.work) !== null); if (go.length) { t[k] = t[k].filter(p => !go.includes(p)); for (const p of go) sim.depart(p, p.work, true); }
   }
   return sim;
+}
+// A map can be corrected after a game was saved on it. Neighbourhoods that now lie in water move to the nearest dry land. True if
+// that, or a different river, changes who can walk to which station.
+function newGround(sim) {
+  const T = sim.terrain; let moved = false;
+  for (const t of sim.tiles) {
+    if (T.at(t.x, t.y) !== 1) continue; let best = null;
+    for (let i = -20; i <= 20; i++) for (let j = -20; j <= 20; j++) { const x = t.x + i * 0.1, y = t.y + j * 0.1, d = i * i + j * j; if (d <= 400 && (!best || d < best.d) && T.inside(x, y) && [[0, 0], [0.16, 0], [-0.16, 0], [0, 0.16], [0, -0.16]].every(([a, b]) => T.at(x + a, y + b) === 0)) best = { x, y, d }; }
+    if (best) { t.x = best.x; t.y = best.y; moved = true; }
+  }
+  return moved || sim.tiles.some(t => [...sim.net.stations.values()].some(s => Math.hypot(s.x - t.x, s.y - t.y) <= CFG.station.walk && sim.walkBlocked(s, t) === t.access.some(a => a.s === s.id)));
 }
 // Saves from before extra services: a short run was one more main service that ended at a middle stop. How often each runs stays the same.
 function toExtras(net) {

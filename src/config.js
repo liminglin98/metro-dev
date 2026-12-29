@@ -77,6 +77,7 @@ export const CFG = {
     calm: [0.7, 1.1],                             // station crowding (peak / capacity) where the pull starts to fade, and is gone
     open: { homes: 1.6, jobs: 1, full: 24 },      // on served land outside every district: new homes and jobs a week per neighbourhood at full pull; size at which that stops
     land: 1.5 },                                  // money per extra home or job
+  lake: { span: 4, fill: 0.1 },      // people walk round a lake up to `span` km across; water that fills less of its span squared than `fill` is a river
   region: { margin: 2.6, notice: 11, ease: 3, lead: 6, clear: 1.5 },      // lead: days before a project is announced that the map starts to widen; clear: km always shown around one
     // km shown around open districts; days before opening that the map starts to widen; days it takes
   // Which districts open, see plan.js: pull of nearer ones (km); weeks of randomness; share of projects that jump over the border;
